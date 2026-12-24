@@ -1,2 +1,4 @@
 /target
+/contracts/cache
+/contracts/out
 __pycache__/

@@ -1,0 +1,38 @@
+# Settings for Foundry 1.11.0. The tests need no library and no network.
+
+[profile.default]
+libs = []
+solc = "0.8.39"
+# The contracts run on every chain with the Cancun upgrade: Ethereum, Arbitrum One, Base and others.
+evm_version = "cancun"
+# The tests run with the rules of Osaka, which Ethereum and Arbitrum One have now. tests/run-tests.py repeats them with
+# those of Amsterdam, which Ethereum plans for January 2027. New storage then costs several times as much gas.
+hardfork = "osaka"
+optimizer = true
+optimizer_runs = 1000000
+# solc 0.8.39 has three known bugs (docs/bugs_by_version.json in its source). One needs the IR pipeline and one needs
+# the Yul optimizer, so both are off. The third needs ABI coder v1, which these contracts do not use.
+via_ir = false
+optimizer_details = { yul = false }
+# Without metadata, the same source gives the same code on every computer.
+bytecode_hash = "none"
+cbor_metadata = false
+# The tests start at this time and have as much gas as they need.
+block_timestamp = 1800000000
+gas_limit = "18446744073709551615"
+fs_permissions = [{ access = "read", path = "../tests/vectors.txt" }]
+
+# A fixed seed: every run does the same.
+[fuzz]
+runs = 200
+seed = "0x4f6d627265"
+
+[invariant]
+runs = 200
+depth = 100
+workers = 1
+fail_on_revert = true
+show_metrics = false
+
+[lint]
+lint_on_build = false

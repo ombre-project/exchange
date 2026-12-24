@@ -3,6 +3,8 @@
 
 mod common;
 use common::*;
+use curve25519_dalek::scalar::Scalar;
+use sha3::{Digest, Keccak256};
 use std::collections::HashMap;
 use swap_keys::*;
 
@@ -142,4 +144,65 @@ fn joint_accounts_have_the_expected_keys_and_addresses() {
         assert_eq!(joint.address(Network::Testnet), field[7]);
         assert_eq!(joint.address(Network::Stagenet), field[8]);
     }
+}
+
+/// One hash over the commitments of many secrets, as tests/vectors.txt describes it.
+fn chain(secrets: impl Iterator<Item = Scalar>) -> String {
+    let link = |hash: Word, secret: Scalar| {
+        let share = SpendShare::from_bytes(&secret.to_bytes()).unwrap();
+        Keccak256::new()
+            .chain_update(hash)
+            .chain_update(share.public().commitment())
+            .finalize()
+            .into()
+    };
+    to_hex(&secrets.fold([0; 32], link))
+}
+
+#[test]
+fn numbers_next_to_powers_of_two_have_the_expected_commitments() {
+    let mut powers = vec![Scalar::ONE];
+    for k in 0..252 {
+        powers.push(powers[k] + powers[k]);
+    }
+    let next_to = |power: &Scalar| [power - Scalar::ONE, *power, power + Scalar::ONE];
+    let below_l = powers[..252].iter().map(|power| -power);
+    let secrets: Vec<_> = powers[1..].iter().flat_map(next_to).chain(below_l).collect();
+    let line = &lines("powers", 1)[0];
+    assert_eq!(line[0], secrets.len().to_string());
+    assert_eq!(line[1], chain(secrets.into_iter()));
+}
+
+/// One million secrets. contracts/test/Million.t.sol does the same with the contract.
+#[test]
+fn a_million_secrets_have_the_expected_commitments() {
+    let series = lines("series", 17);
+    let mut name = [0; 32];
+    name[..21].copy_from_slice(b"Ombre Exchange series");
+    let secret = |i: u64| {
+        let number = Keccak256::new()
+            .chain_update(name)
+            .chain_update([0; 24])
+            .chain_update(i.to_be_bytes());
+        let mut word: Word = number.finalize().into();
+        word.reverse();
+        Scalar::from_bytes_mod_order(word)
+    };
+    std::thread::scope(|scope| {
+        for line in &series {
+            scope.spawn(move || {
+                let [first, count] = [0, 1].map(|field| line[field].parse::<u64>().unwrap());
+                assert_eq!(
+                    line[2],
+                    chain((first..first + count).map(secret)),
+                    "series {first}"
+                );
+            });
+        }
+    });
+    let million: u64 = series[1..]
+        .iter()
+        .map(|line| line[1].parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(million, 1_000_000);
 }

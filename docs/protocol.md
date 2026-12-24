@@ -1,7 +1,7 @@
 # The Ombre Exchange protocol, version 1
 
-This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4. The
-contract of section 5 and the program that follows sections 6 to 9 are the next steps.
+This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4, and
+`contracts` implements section 5. The program that follows sections 6 to 9 is the next step.
 
 ## 1. The idea
 
@@ -86,7 +86,8 @@ does not give the secret away.
 address. Both sides compute it, and both can watch it. The pair is refused if the spend key is the identity, if the
 view key is 0, or if both public keys are equal, as in the addresses of legacy Ombre wallets.
 
-**The commitment.** The escrow stores the Keccak-256 hash of each public share in its 32-byte Ombre encoding.
+**The commitment** to a public share is the Keccak-256 hash of its 32-byte Ombre encoding. The escrow is bound to both
+commitments.
 
 ## 4. Revealed secrets
 
@@ -99,34 +100,75 @@ any keys, and answers with the address that it was given.
 
 ## 5. The escrow contract
 
-Every swap has its own escrow, at its own address. If an issuer freezes one escrow, the other swaps go on. A factory
-opens the escrow, takes the payment into it, and checks that the balance grew by exactly the agreed amount. The factory
-has no owner, no settings and no way to change or empty an escrow.
+Every swap has its own `Escrow`, at its own address. If an issuer freezes one escrow, the other swaps go on. The
+`EscrowFactory` opens the escrow, takes the payment into it, and checks that the balance grew by exactly the agreed
+amount. The factory has no owner, no settings and no way to change or empty an escrow.
 
-An escrow is bound to these terms: buyer, seller, token, amount, both commitments, T1, T2 and the deal ID. Its address
-follows from them, so both sides know it before anything is paid. T1 and T2 count from the block that opens it.
+**The terms.** An escrow is bound to these nine words, encoded like a deal:
 
-| Time | Before `ready` | After `ready` |
+| Word | Name | Content |
+| ---: | :--- | :--- |
+| 1 | `buyer` | Buyer's address: pays into the escrow and gets any refund |
+| 2 | `seller` | Seller's address: gets the payment |
+| 3 | `asset` | Token address, or 0 for ETH |
+| 4 | `amount` | Payment, in the smallest unit of the asset |
+| 5 | `buyerKey` | Commitment to the buyer's public share `A` |
+| 6 | `sellerKey` | Commitment to the seller's public share `B` |
+| 7 | `t1` | T1, in seconds after the escrow opens |
+| 8 | `t2` | T2, in seconds after the escrow opens |
+| 9 | `dealId` | The deal ID |
+
+**The address** follows from the terms, so both sides know it before anything is paid. It is the CREATE2 address
+(EIP-1014) for the factory, the Keccak-256 hash of the nine words, and the code of a minimal proxy (EIP-1167) for
+`IMPLEMENTATION()` of the factory. `escrowOf(terms)` computes it, too. Every other call takes the terms as well, and
+the escrow refuses terms that do not give its own address.
+
+**The calls.** T1 and T2 count from the block that opens the escrow.
+
+| Call | Who can send it | When it works |
+| :--- | :--- | :--- |
+| `open(terms, minOpenTime, maxOpenTime)`, to the factory | the buyer | once, from the first to the second time |
+| `ready(terms)` | the buyer | once, before T1 |
+| `claim(terms, b)` pays the seller | anybody who knows `b` | when it is the seller's turn |
+| `refund(terms, a)` pays the buyer | anybody who knows `a` | when it is the buyer's turn |
+| `payout(terms)` repeats a payment that failed | anybody | after a claim or refund |
+
+| Whose turn it is | Before `ready` | After `ready` |
 | :--- | :--- | :--- |
 | Before T1 | the buyer can refund | the seller can claim |
 | From T1, before T2 | the seller can claim | the seller can claim |
 | From T2 | the buyer can refund | the buyer can refund |
 
-- Only the buyer can open the escrow, because the payment is taken from the account that calls the factory. The call
-  names the earliest and the latest time at which it may run. Arbitrum's blocks may be dated up to 24 hours behind
-  the real time, and without this limit an escrow could open with most of T1 already gone.
-- `ready()` tells the seller that the OMB has arrived. Only the buyer can call it, and only before T1.
-- `claim(b)` pays the seller and `refund(a)` pays the buyer. Anybody may send them, because the money can only go to
-  the address in the terms.
-- The contract accepts a secret `s` only if `0 < s < L` and the hash of the encoded point `s*G` equals the commitment.
-  It computes the point itself, on Ombre's own curve. The known ETH-XMR swaps need a proof across two curves
-  instead; this one does not.
-- A claim or refund is final, even if the token transfer fails, for example because the token is paused. `payout()`
-  repeats the transfer later, to the same address. Without this rule, a failed claim would publish the seller's secret
-  and still leave the payment to the buyer.
-- ETH is sent with a plain call and no gas limit, because accounts may contain code (EIP-7702).
+- **Opening.** Only the buyer can open the escrow, because the payment is taken from the account that calls the
+  factory. The call names the earliest and the latest time at which it may run. Arbitrum's blocks may be dated up to
+  24 hours behind the real time, and without this limit an escrow could open with most of T1 already gone.
+- **Ready.** `ready` tells the seller that the OMB has arrived.
+- **Secrets.** The contract accepts a secret `s` only if `0 < s < L` and the hash of the encoded point `s*G` equals the
+  commitment. It computes the point itself, on Ombre's own curve. The known ETH-XMR swaps need a proof across two
+  curves instead; this one does not. The events `Claimed(b)` and `Refunded(a)` publish the secret for the other side.
+- **Final.** A claim or refund is final, even if the payment fails, for example because the token is paused. `payout`
+  repeats it later, to the same address. Without this rule, a failed claim would publish the seller's secret and
+  still leave the payment to the buyer. Only the event `PaidOut` shows that the payment has left the escrow.
+- **ETH** is sent with all the gas that is left, because accounts may contain code (EIP-7702). The answer of such an
+  account is not read, so it cannot stop a claim.
+- **Everything goes to one side.** A payment is all that the escrow holds. So a token whose balances change later
+  cannot leave a rest behind.
+- **Frozen factory.** If an issuer freezes the factory, no new swap can open with that token. Open escrows do not need
+  the factory.
+
+The contracts are the same on every EVM chain with the Cancun upgrade: assets, amounts and time limits come with the
+terms. The factory needs the precompiled contract for modular exponentiation (EIP-198) and cannot be created on a chain
+where the key check does not work.
+
+With simple test tokens, opening costs 117,000 to 162,000 gas, `ready` 37,000, and a claim or refund 174,000 to 248,000.
+The last figure depends on the secret: each 1 in its binary form adds a step. Amsterdam, the upgrade that Ethereum plans
+for 26 January 2027, makes new storage and new accounts more expensive. After it, opening costs 431,000 to 571,000, and
+a claim or refund up to 406,000. The contracts contain no fixed amount of gas, so new prices do not break them.
 
 ## 6. Time limits on Arbitrum One
+
+These limits belong to the chain and not to the contract. Another chain needs its own, and its own rule for when a
+payment there is final.
 
 | | Value | Reason |
 | :--- | :--- | :--- |
@@ -144,7 +186,7 @@ follows from them, so both sides know it before anything is paid. T1 and T2 coun
 3. The buyer opens the escrow and pays into it.
 4. The seller waits until Ethereum has finalized the block that opened the escrow, checks the escrow's terms, balance
    and opening time, and sends the OMB to the joint address in one payment.
-5. The buyer waits for the confirmations, checks the payment (section 9) and calls `ready()`.
+5. The buyer waits for the confirmations, checks the payment (section 9) and calls `ready`.
 6. The seller claims with `b`.
 7. The buyer computes the spend key `a + b mod L` and sends the OMB on to the buyer's own wallet.
 
@@ -181,13 +223,20 @@ The protocol relies on both chains:
    while Arbitrum One makes no blocks. Close to T1, with the OMB already there, the buyer calls `ready()` and does not
    refund.
 6. **Keep ETH for the fees.** Before a swap starts, each side's account must hold enough ETH for every transaction that
-   side may need, on top of the payment. A buyer who cannot pay for `ready()` or `refund(a)` loses the payment at T1.
-7. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, and have the right
+   side may need, on top of the payment. That means their full gas limits at five times the current price or more,
+   because fees can jump. A buyer who cannot pay for `ready` or `refund` loses the payment at T1.
+7. **Give a claim or refund ample gas, and ask for no estimate.** It succeeds even if the payment inside it fails for
+   lack of gas, and a node's estimate is the smallest amount with which it succeeds. The estimate also shows the secret
+   to the node. So the program sets a fixed, high limit, plus the part for Ethereum that Arbitrum adds. Gas that is left
+   over costs nothing. If no `PaidOut` came, the program calls `payout`.
+8. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, and have the right
    block 0. A private chain can imitate all of that, so each release also names a recent block that the node must have.
-8. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
+9. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
    the talks before any key is made.
-9. **Keep secrets off the command line.** `ombred` and `ombre-wallet-rpc` take their login from the variable
-   `RPC_LOGIN`. They tie a login to one TCP connection.
+10. **Keep secrets off the command line.** `ombred` and `ombre-wallet-rpc` take their login from the variable
+    `RPC_LOGIN`. They tie a login to one TCP connection.
+11. **One profile for each chain.** The chain ID, the factory, the tokens, T1, T2, the rule for finality and the habits
+    of single tokens are in one place for each EVM chain, and nowhere else in the program.
 
 ## 10. Payments on Arbitrum One (chain ID 42161)
 

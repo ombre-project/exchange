@@ -9,19 +9,23 @@
 # hashes, deals, proofs and addresses. It shares no code with the Rust library. It is slow, and it does not protect
 # secrets, so it is only for tests.
 #
-# Both implementations check the same file, tests/vectors.txt:
-#   - this script computes every value in the file again and compares it;
-#   - crates/swap-keys/tests/vectors.rs does the same with the Rust library.
+# Three implementations check the same file, tests/vectors.txt:
+#   - this script computes the values in the file again and compares them;
+#   - crates/swap-keys/tests/vectors.rs does the same with the Rust library;
+#   - the tests in contracts/test do it with the escrow contract, as far as the contract needs them.
 # The script also checks the token addresses in docs/protocol.md, whose capital letters are a checksum (EIP-55).
 #
 # Run from the repository folder:
-#   python3.15 tests/reference.py             checks tests/vectors.txt and docs/protocol.md
+#   python3.15 tests/reference.py             checks tests/vectors.txt and docs/protocol.md, in a few seconds. It leaves
+#                                             the one million secrets of the long series to Rust and the contract.
+#   python3.15 tests/reference.py --all       checks those, too. This keeps every CPU core busy for minutes.
 #   python3.15 tests/reference.py --write     writes tests/vectors.txt again; the result is always the same
 import sys
 
 if sys.version_info < (3, 15):
     sys.exit(f"reference.py needs Python 3.15 or newer; this is Python {sys.version.split()[0]}.")
 import re, struct
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,9 +76,11 @@ D = -121665 * pow(121666, -1, P) % P
 IDENTITY = (0, 1)
 
 def add(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int]:
+    """x = (x1*y2 + y1*x2) / (1 + k) and y = (y1*y2 + x1*x2) / (1 - k), with one division for both"""
     (x1, y1), (x2, y2) = a, b
     k = D * x1 * x2 * y1 * y2 % P
-    return ((x1 * y2 + y1 * x2) * pow(1 + k, -1, P) % P, (y1 * y2 + x1 * x2) * pow(1 - k, -1, P) % P)
+    inverse = pow(1 - k * k, -1, P)
+    return ((x1 * y2 + y1 * x2) * (1 - k) * inverse % P, (y1 * y2 + x1 * x2) * (1 + k) * inverse % P)
 
 def multiply(n: int, point: tuple[int, int]) -> tuple[int, int]:
     result = IDENTITY
@@ -109,6 +115,17 @@ def decode(data: bytes) -> tuple[int, int] | None:
     return (x, y) if (x, y) != IDENTITY and multiply(L, (x, y)) == IDENTITY else None
 
 BASE = (solve_x(4 * pow(5, -1, P) % P, 0), 4 * pow(5, -1, P) % P)
+DOUBLINGS = [BASE]   # 2^i * G
+for _ in range(252):
+    DOUBLINGS.append(add(DOUBLINGS[-1], DOUBLINGS[-1]))
+
+def public_key(secret: int) -> bytes:
+    """The encoding of secret * G"""
+    result = IDENTITY
+    for i, point in enumerate(DOUBLINGS):
+        if secret >> i & 1:
+            result = add(result, point)
+    return encode(result)
 
 # ------------------------------------------------------------------ Words, deals and proofs (docs/protocol.md)
 def word(n: int) -> bytes:
@@ -179,12 +196,15 @@ def address(network: str, spend_key: bytes, view_key: bytes) -> str:
 
 # ------------------------------------------------------------------ The vectors
 HEADER = """\
-# Test vectors for the keys of Ombre Exchange. tests/reference.py wrote this file and checks it; the Rust library
-# checks it too (crates/swap-keys/tests/vectors.rs). Every secret in it is public: never use one for real money.
+# Test vectors for the keys of Ombre Exchange. tests/reference.py wrote this file and checks it. The Rust library and
+# the escrow contract check it, too (crates/swap-keys/tests/vectors.rs, contracts/test). Every secret in it is
+# public: never use one for real money.
 #
 # One vector per line, fields separated by spaces. Points, proofs and wallet keys are in Ombre's little-endian bytes;
 # secrets are uint256 words, big-endian, the way the escrow contract takes them.
 #   share <secret> <public key> <commitment>
+#   powers <count> <chain>: the secrets 2^k - 1, 2^k and 2^k + 1 for k = 1 to 252, then L - 2^k for k = 0 to 251
+#   series <first> <count> <chain>: the secrets Keccak-256("Ombre Exchange series", i) mod L for i = <first>, ...
 #   bad-secret <word> <reason>
 #   bad-point <public key> <reason>
 #   deal <name> <network> <OMB amount> <confirmations> <chain ID> <factory> <asset> <asset amount> <buyer> <seller>
@@ -193,7 +213,12 @@ HEADER = """\
 #   bad-proof <deal name> <role> <public key> <proof> <reason>
 #   joint <buyer secret> <seller secret> <buyer view secret> <seller view secret> <wallet spend key>
 #         <wallet view key> <mainnet address> <testnet address> <stagenet address>
+#
+# A chain is one hash over the commitments of many secrets. It starts as 0, and each commitment c turns the chain h
+# into Keccak-256(h, c).
 """
+
+SERIES = [(0, 1000)] + [(i * 62_500, 62_500) for i in range(16)]   # first and count. The long ones cover one million.
 
 # Test wallets from Ombre's own tests (tests/ombre/commit-3.12b-check.py), which compare them with the real wallet:
 # spend key, view key, mainnet address. The first three joint vectors add up to these keys.
@@ -213,6 +238,21 @@ def sample(name: str, i: int) -> int:
     """Number i of a fixed, random-looking series from 1 to L - 1."""
     return int.from_bytes(keccak256(f"Ombre Exchange test vector {name} {i}".encode()), "big") % (L - 1) + 1
 
+def chain(secrets) -> str:
+    result = bytes(32)
+    for secret in secrets:
+        result = keccak256(result + keccak256(public_key(secret)))
+    return result.hex()
+
+def series(first: int, count: int) -> str:
+    name = tag("Ombre Exchange series")
+    return f"series {first} {count} " + chain(
+        int.from_bytes(keccak256(name + word(i)), "big") % L for i in range(first, first + count))
+
+def long_series() -> list[str]:
+    with ProcessPoolExecutor() as pool:
+        return list(pool.map(series, *zip(*SERIES[1:])))
+
 def small_order_points() -> list[tuple[int, int]]:
     """The 8 points whose order divides 8, the identity first."""
     y = 2
@@ -221,14 +261,18 @@ def small_order_points() -> list[tuple[int, int]]:
     generator = multiply(L, (x, y))
     return [multiply(i, generator) for i in range(8)]
 
-def vector_lines() -> list[str]:
+def vector_lines(long_series: list[str]) -> list[str]:
     lines = []
 
     secrets = {1, 2, 3, L - 2, L - 1}
     secrets |= {2**k + offset for k in (8, 16, 32, 64, 127, 128, 192, 248, 251, 252) for offset in (-1, 0, 1)}
     for secret in sorted(secrets) + [sample("share", i) for i in range(64)]:
-        key = encode(multiply(secret, BASE))
+        key = public_key(secret)
         lines.append(f"share {word(secret).hex()} {key.hex()} {keccak256(key).hex()}")
+
+    powers = [2**k + offset for k in range(1, 253) for offset in (-1, 0, 1)] + [L - 2**k for k in range(252)]
+    lines.append(f"powers {len(powers)} {chain(powers)}")
+    lines += [series(*SERIES[0]), *long_series]
 
     for secret, reason in ((0, "zero"), (L, "L"), (L + 1, "L+1"), (2 * L, "2L"), (2 * L + 1, "2L+1"), (P - 1, "p-1"),
                            (P, "p"), (P + 1, "p+1"), (2**255 - 1, "2^255-1"), (2**255, "2^255"),
@@ -335,14 +379,19 @@ def check_self() -> int:
         sys.exit("reference.py is wrong: the group orders do not fit")
     return len(known) + 2
 
-def check_vectors() -> int:
+def check_vectors(everything: bool) -> int:
     """Compares the file with fresh values, then judges the bad lines and the proofs by the rules, not by the list."""
     if not VECTORS.is_file():
         sys.exit(f"{VECTORS} is missing; --write makes it")
     text = VECTORS.read_text()
-    if text != HEADER + "".join(line + "\n" for line in vector_lines()):
+    known = [line for line in text.splitlines() if line.startswith("series ")][1:]
+    if [line.split()[:3] for line in known] != [["series", str(first), str(count)] for first, count in SERIES[1:]]:
+        sys.exit("tests/vectors.txt does not have the long series")
+    if text != HEADER + "".join(line + "\n" for line in vector_lines(long_series() if everything else known)):
         sys.exit("tests/vectors.txt differs from what this script computes")
     lines = [line.split() for line in text.splitlines() if not line.startswith("#")]
+    if not everything:
+        lines = [line for line in lines if " ".join(line) not in known]
     ids = {line[1]: bytes.fromhex(line[-1]) for line in lines if line[0] == "deal"}
     for kind, *fields in lines:
         match kind:
@@ -377,11 +426,12 @@ def check_token_addresses() -> int:
 if __name__ == "__main__":
     if sys.argv[1:] == ["--write"]:
         check_self()
-        VECTORS.write_text(HEADER + "".join(line + "\n" for line in vector_lines()))
+        VECTORS.write_text(HEADER + "".join(line + "\n" for line in vector_lines(long_series())))
         print(f"wrote {VECTORS.relative_to(ROOT)}")
-    elif sys.argv[1:]:
-        sys.exit("usage: python3.15 tests/reference.py [--write]")
+    elif sys.argv[1:] not in ([], ["--all"]):
+        sys.exit("usage: python3.15 tests/reference.py [--all | --write]")
     else:
-        counts = {"known values": check_self(), "vectors": check_vectors(), "token addresses": check_token_addresses()}
+        counts = {"known values": check_self(), "vectors": check_vectors(sys.argv[1:] == ["--all"]),
+                  "token addresses": check_token_addresses()}
         print(", ".join(f"{count} {name}" for name, count in counts.items()))
         print(f"PASS {sum(counts.values())} checks")

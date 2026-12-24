@@ -14,9 +14,9 @@ that runs on your own computer, not a trading website.
 
 ## Status
 
-In development. **It cannot swap anything yet.** This version contains the protocol and the library that makes and
-checks the keys. The contract, the swap program and the command line follow. Swaps on Ombre's mainnet stay switched
-off until that network has launched.
+In development. **It cannot swap anything yet.** This version contains the protocol, the library that makes and checks
+the keys, and the contract that holds the payment. The contract is not on any network yet. The swap program and the
+command line follow. Swaps on Ombre's mainnet stay switched off until that network has launched.
 
 ## How a swap works
 
@@ -48,17 +48,23 @@ A swap takes about 40 minutes when both sides are online. [docs/protocol.md](doc
 
 ## Build and test
 
-You need [Rust](https://rustup.rs) and a C compiler as the linker. `rust-toolchain.toml` picks the Rust version.
+You need [Rust](https://rustup.rs) with a C compiler as the linker, and [Foundry](https://getfoundry.sh) 1.11.0 for
+the contracts. `rust-toolchain.toml` picks the Rust version and `contracts/foundry.toml` the Solidity compiler.
 
 ```sh
 git clone https://git.code.sf.net/p/ombre/exchange ombre-exchange
 cd ombre-exchange
 cargo fetch --locked
 cargo test --locked --offline
+cd contracts
+forge test
 ```
 
-`tests/run-tests.py` runs these tests and two more: a second implementation in Python that checks the same vectors,
-and a check of the addresses with Ombre's own wallet. It needs Python 3.15 and `ombre-wallet-rpc`:
+`forge test` checks the contract with one million secrets, which takes some minutes on a small computer.
+
+`tests/run-tests.py` runs all of this and repeats the contract tests with the rules of Ethereum's next upgrade. It adds
+two more tests: a second implementation in Python that checks the same vectors, and a check of the addresses with
+Ombre's own wallet. It needs Python 3.15 and `ombre-wallet-rpc`:
 
 ```sh
 python3.15 tests/run-tests.py --ombre-bin ~/ombre/build/release/bin
@@ -70,7 +76,9 @@ python3.15 tests/run-tests.py --ombre-bin ~/ombre/build/release/bin
 | :--- | :--- |
 | `docs/protocol.md` | The protocol: deal, keys, contract, time limits, failures |
 | `crates/swap-keys` | The library for keys, proofs and Ombre addresses |
-| `tests/vectors.txt` | Test vectors that both implementations check |
+| `contracts/src` | The escrow, its factory and the key check on Ombre's curve, in Solidity |
+| `contracts/test` | Their tests |
+| `tests/vectors.txt` | Test vectors that Rust, Solidity and Python check |
 | `tests/reference.py` | The second implementation, in plain Python |
 | `tests/wallet_check.py` | The check with Ombre's own wallet |
 | `tests/run-tests.py` | Runs everything |

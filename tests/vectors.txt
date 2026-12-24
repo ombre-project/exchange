@@ -1,9 +1,12 @@
-# Test vectors for the keys of Ombre Exchange. tests/reference.py wrote this file and checks it; the Rust library
-# checks it too (crates/swap-keys/tests/vectors.rs). Every secret in it is public: never use one for real money.
+# Test vectors for the keys of Ombre Exchange. tests/reference.py wrote this file and checks it. The Rust library and
+# the escrow contract check it, too (crates/swap-keys/tests/vectors.rs, contracts/test). Every secret in it is
+# public: never use one for real money.
 #
 # One vector per line, fields separated by spaces. Points, proofs and wallet keys are in Ombre's little-endian bytes;
 # secrets are uint256 words, big-endian, the way the escrow contract takes them.
 #   share <secret> <public key> <commitment>
+#   powers <count> <chain>: the secrets 2^k - 1, 2^k and 2^k + 1 for k = 1 to 252, then L - 2^k for k = 0 to 251
+#   series <first> <count> <chain>: the secrets Keccak-256("Ombre Exchange series", i) mod L for i = <first>, ...
 #   bad-secret <word> <reason>
 #   bad-point <public key> <reason>
 #   deal <name> <network> <OMB amount> <confirmations> <chain ID> <factory> <asset> <asset amount> <buyer> <seller>
@@ -12,6 +15,9 @@
 #   bad-proof <deal name> <role> <public key> <proof> <reason>
 #   joint <buyer secret> <seller secret> <buyer view secret> <seller view secret> <wallet spend key>
 #         <wallet view key> <mainnet address> <testnet address> <stagenet address>
+#
+# A chain is one hash over the commitments of many secrets. It starts as 0, and each commitment c turns the chain h
+# into Keccak-256(h, c).
 share 0000000000000000000000000000000000000000000000000000000000000001 5866666666666666666666666666666666666666666666666666666666666666 1e609dc09abbd7bca35029ffbf164d05496b441a97d9f13020d869762acd0ee1
 share 0000000000000000000000000000000000000000000000000000000000000002 c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022 fd076bcfa2c58d0a65a433c94a91239c8df325da0a112dd9d57dad89dfa6f1d2
 share 0000000000000000000000000000000000000000000000000000000000000003 d4b4f5784868c3020403246717ec169ff79e26608ea126a1ab69ee77d1b16712 2c6bb15d5b6c4734fa695e865903c02fb349a1ba61acaa4542baf32ca3c5c4b5
@@ -111,6 +117,24 @@ share 08427e708b9db89bb9ec4a4f1cf3f515417e09c0415d4ec3badfa6e956ea36e3 29a74725b
 share 0eed297c0ca043e1dbb8439a8c7f713d3b188b81cf3f8918d69950519f844b08 692b61f883bfacecb7362c7f8f1a350cb496810d5da3b2fffafc01c54390eb47 8e651505726fb041f79b15e8c91cc778c8ae7f7628cfe3cb18a4d0cbc24bc6bd
 share 037f0869c684bd84401071569e8dd776b821c22ae7f9c7a96f6cab1a2299c570 c58ef40cd7d2b12afaece360ee9a8a1bf34634b47751247bc4786f351d3341bf ccc1edd22ce00ab389b9376e8461374f44b8b74cd9618d99231d7aa7646d24f2
 share 0dd13fe4e85e9388a8cbe4440c812a8284b8ded7fa2b6d04b4663a8ccffa6357 fb3677a69217fd44946e5ab03b771d1f1b3b639d042c622e81bc1f9959c7d6e4 42230b5dc797ed8b2e1394f9a0b40f211ad74654d5eb272344d69179e49e8d2d
+powers 1008 be7a77eaef6fe22e91bdcee10adab1e80d6e9e9d01f73e73d19b1ff6cc747a83
+series 0 1000 47803d499afbfbc54f20d752c8b293bfa6ff03bf36d3cf87934f910f57b3bf1a
+series 0 62500 49245a9147532f9ce01a07bb2a8655ef5cbd4cccfa76fb6a9e5d591292573cc1
+series 62500 62500 4fd88ff348511572c12cb15288ec851d232bfa17563d17f132a4b7d74773e2ff
+series 125000 62500 5cca806e0abb43d5f3fc2b25b1a6454b6feca9f50d4c4c311feb01747ceae50f
+series 187500 62500 8789b65d9ebe0fe563e51d5c4334014c436f33c9a8da17cb2f02a944648c5222
+series 250000 62500 5d23bb706b3a1aa97324d6419988cb45076fbde120a4812f6f93054fa09ea6e3
+series 312500 62500 1467eef99cec13fbb5cbae99b45cc4059d6d49b898d325b9788406f4eb9be4dc
+series 375000 62500 5043bec8713c4b107630d9d251a9ea10189265d208eb0785320807f505ed7406
+series 437500 62500 7a3ca0f86e80eeeef8e71c2bc60072920d276d34aca5d1adf22ccf57cb03a522
+series 500000 62500 79cc37a2f7adb6853dddb29bb38fe42fbfbd105c4db458706c0315483b5e73a4
+series 562500 62500 284a5d4598e113b92c2c75ce5b6e6776a6b66b994746942cd304e2b1b2f814fa
+series 625000 62500 089d32cd78cd870aa35494b06d79ddfe3e063beefdac4f8b4b2cfdcce4c3d8b7
+series 687500 62500 7ffac9de1220fc067823d749be53d1e72338d7ff39a14ee715f8bc11b550e9eb
+series 750000 62500 95488160a629f3475928e96eca914b1b4d4d8cedca38a62968804d4e94902c90
+series 812500 62500 581dec3a90b2e009a9e5226ba6545cfc8dca3ce636f03547b2a73321009b463d
+series 875000 62500 006ba80e5d22ca2e1686230d74294b4a56fe336ebdd6f6972b957980f709ef3a
+series 937500 62500 64089bda9e64310818c5a22903fb0f15df48bf5db02bf30cd2fcbe4108c4f09d
 bad-secret 0000000000000000000000000000000000000000000000000000000000000000 zero
 bad-secret 1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed L
 bad-secret 1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ee L+1
