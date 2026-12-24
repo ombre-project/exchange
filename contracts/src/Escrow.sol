@@ -9,7 +9,7 @@ import {EscrowAddress, Terms} from "./Terms.sol";
 ///
 /// The buyer has locked ETH or a token here, and the seller sends OMB to an address whose key has two halves, a and b.
 /// Whoever takes the payment publishes a half: the seller's claim publishes b, and the buyer's refund publishes a.
-/// Nobody can change these rules, and the payment can only go to the buyer or the seller.
+/// Nobody can change these rules. The payment goes to the side that published its half, or to where that side sends it.
 contract Escrow {
     enum State {
         None,
@@ -46,6 +46,8 @@ contract Escrow {
     error NotNow();
     error WrongSecret();
     error NotPaid();
+    error NotTheWinner();
+    error BadRecipient();
 
     /// This runs once, when the factory is created. On a chain where the key check does not work, nobody could ever
     /// take a payment out again, so there must be no factory there.
@@ -62,6 +64,7 @@ contract Escrow {
     /// The factory calls this once, together with the payment, in the transaction that creates the escrow.
     function start() external payable {
         if (msg.sender != FACTORY) revert NotTheFactory();
+        if (state != State.None) revert NotNow();
         openedAt = uint64(block.timestamp);
         state = State.Open;
     }
@@ -99,8 +102,15 @@ contract Escrow {
 
     /// Repeats a payment that failed, for example because the token was paused. Anybody may send this.
     function payout(Terms calldata terms) external boundTo(terms) {
-        if (state != State.Claimed && state != State.Refunded) revert NotNow();
-        if (!_pay(terms.asset, state == State.Claimed ? terms.seller : terms.buyer)) revert NotPaid();
+        if (!_pay(terms.asset, _winner(terms))) revert NotPaid();
+    }
+
+    /// Sends a payment that failed to another address, because the winner's own account cannot receive it. Only the
+    /// winner may do this.
+    function payoutTo(Terms calldata terms, address recipient) external boundTo(terms) {
+        if (msg.sender != _winner(terms)) revert NotTheWinner();
+        if (recipient == address(0) || recipient == address(this)) revert BadRecipient();
+        if (!_pay(terms.asset, recipient)) revert NotPaid();
     }
 
     /// The only place that decides who can act. It is the table in section 5 of docs/protocol.md.
@@ -110,6 +120,13 @@ contract Escrow {
         if (age >= terms.t2) return Side.Buyer;
         if (age >= terms.t1 || state == State.Ready) return Side.Seller;
         return Side.Buyer;
+    }
+
+    /// Who took the payment: the seller with a claim, or the buyer with a refund.
+    function _winner(Terms calldata terms) private view returns (address) {
+        if (state == State.Claimed) return terms.seller;
+        if (state == State.Refunded) return terms.buyer;
+        revert NotNow();
     }
 
     /// Sends everything that is here. It does not revert if that fails: the secret is public by now, so the claim or

@@ -125,6 +125,28 @@ contract BonusOnTransfer is Token {
     }
 }
 
+/// Works, but writes something down whenever somebody asks for a balance.
+contract RestlessToken {
+    mapping(address => uint256) private held;
+    uint256 public questions;
+
+    function mint(address to, uint256 amount) external {
+        held[to] += amount;
+    }
+
+    function approve(address, uint256) external pure {}
+
+    function transferFrom(address from, address to, uint256 amount) external {
+        held[from] -= amount;
+        held[to] += amount;
+    }
+
+    function balanceOf(address owner) external returns (uint256) {
+        ++questions;
+        return held[owner];
+    }
+}
+
 /// Everybody's balance grows or shrinks without a transfer, as with stETH or AMPL.
 contract RebasingToken is Token {
     uint256 public percent = 100;

@@ -132,6 +132,50 @@ contract PayoutTest is Swaps {
         vm.assertEq(token.balanceOf(buyer), 1000, "back to the buyer");
     }
 
+    /// The winner's own account may never be able to receive the payment. Then the winner can name another address, and
+    /// nobody else can.
+    function test_only_the_winner_can_name_another_address() external {
+        token = new Token();
+        for (uint256 i = 0; i < 4; ++i) {
+            Terms memory terms = newTerms(i < 2 ? ETH : address(token), 1000);
+            bool isClaim = i % 2 == 0;
+            (address winner, address loser) = isClaim ? (seller, buyer) : (buyer, seller);
+            address other = address(uint160(0x07E2 + i));
+            Escrow escrow = isClaim ? openAndReady(terms) : open(terms);
+            address[5] memory all = [winner, loser, STRANGER, other, address(factory)];
+            for (uint256 j = 0; j < all.length; ++j) {
+                expectPayoutToFails(escrow, terms, all[j], other, Escrow.NotNow.selector); // nobody has won yet
+            }
+            if (i < 2) giveCode(isClaim ? SELLER_KEY : BUYER_KEY, address(new RefusingReceiver()));
+            else token.freeze(winner, true);
+            if (isClaim) escrow.claim(terms, B);
+            else escrow.refund(terms, A);
+
+            for (uint256 j = 1; j < all.length; ++j) {
+                expectPayoutToFails(escrow, terms, all[j], other, Escrow.NotTheWinner.selector);
+            }
+            expectPayoutToFails(escrow, terms, winner, address(0), Escrow.BadRecipient.selector);
+            expectPayoutToFails(escrow, terms, winner, address(escrow), Escrow.BadRecipient.selector);
+            expectPayoutToFails(escrow, terms, winner, winner, Escrow.NotPaid.selector); // still blocked
+            vm.assertEq(balance(terms.asset, address(escrow)), 1000, "still in the escrow");
+
+            vm.expectEmit(address(escrow));
+            emit Escrow.PaidOut(other, 1000);
+            vm.prank(winner);
+            escrow.payoutTo(terms, other);
+            vm.assertEq(balance(terms.asset, other), 1000, "paid to the other address");
+            vm.assertEq(balance(terms.asset, address(escrow)), 0, "left in the escrow");
+            expectState(escrow, isClaim ? Escrow.State.Claimed : Escrow.State.Refunded);
+            expectPayoutToFails(escrow, terms, winner, other, Escrow.NotPaid.selector); // nothing is left
+        }
+    }
+
+    function expectPayoutToFails(Escrow escrow, Terms memory terms, address sender, address to, bytes4 reason) private {
+        vm.expectRevert(reason);
+        vm.prank(sender);
+        escrow.payoutTo(terms, to);
+    }
+
     /// Accounts with code of their own, as contracts or through EIP-7702, get their ETH at once. transfer() and send()
     /// give 2300 gas, which is far too little for the first one. The second one gives a very long answer, and with its
     /// gas limit the claim would fail if it copied the answer.
@@ -298,6 +342,7 @@ contract Reenterer is Hooked {
         _try(address(escrow), abi.encodeCall(escrow.claim, (terms, B_)));
         _try(address(escrow), abi.encodeCall(escrow.refund, (terms, A_)));
         _try(address(escrow), abi.encodeCall(escrow.payout, (terms)));
+        _try(address(escrow), abi.encodeCall(escrow.payoutTo, (terms, address(this))));
         _try(address(escrow), abi.encodeCall(escrow.ready, (terms)));
         _try(address(escrow), abi.encodeCall(escrow.start, ()));
         _try(address(FACTORY), abi.encodeCall(FACTORY.open, (terms, 0, type(uint256).max)));
@@ -352,6 +397,22 @@ contract ReentrancyTest is Swaps {
             vm.assertEq(balance(assets[i], address(attacker)), 1000, "refunded once");
             vm.assertEq(balance(assets[i], address(escrow)), 0, "left in the escrow");
         }
+    }
+
+    /// The same for an address that the winner has named.
+    function test_a_named_address_is_paid_once() external {
+        HookToken token = new HookToken();
+        open(newTerms(address(token), 5000));
+        Terms memory terms = newTerms(address(token), 1000);
+        attacker.aim(terms);
+        Escrow escrow = openAndReady(terms);
+        token.freeze(seller, true);
+        escrow.claim(terms, B);
+        vm.prank(seller);
+        escrow.payoutTo(terms, address(attacker));
+        expectNoSuccess();
+        vm.assertEq(token.balanceOf(address(attacker)), 1000, "paid once");
+        vm.assertEq(token.balanceOf(address(escrow)), 0, "left in the escrow");
     }
 
     /// While the payment is on its way into a new escrow, nothing works there yet. Another escrow can open at that

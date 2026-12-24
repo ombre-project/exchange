@@ -89,6 +89,18 @@ contract Players is Swaps {
         if (expected) require(held(swap) == 0, "payout: paid");
     }
 
+    /// Somebody asks for the payment at another address: the winner in half of the cases.
+    function payoutTo(uint256 i, uint256 who) external {
+        if (swaps.length == 0) return;
+        Swap storage swap = swaps[i % swaps.length];
+        address loser = swap.aIsPublic ? swap.terms.seller : swap.terms.buyer;
+        address[4] memory senders = [winner(swap), winner(swap), loser, STRANGER];
+        bool expected = who % 4 < 2 && isDecided(swap) && held(swap) != 0 && !isBlocked(swap, elsewhere(swap));
+        vm.prank(senders[who % 4]);
+        expect(swap, abi.encodeCall(Escrow.payoutTo, (swap.terms, elsewhere(swap))), expected);
+        if (expected) require(held(swap) == 0, "payoutTo: paid");
+    }
+
     /// Lets time pass: any time up to a day, or right to one second before, at or after a deadline.
     function wait_(uint256 i, uint256 kind, uint32 time) external {
         uint256 target = block.timestamp + time % 1 days;
@@ -127,8 +139,9 @@ contract Players is Swaps {
             Swap storage swap = swaps[i];
             uint256 toBuyer = balance(swap.terms.asset, swap.terms.buyer);
             uint256 toSeller = balance(swap.terms.asset, swap.terms.seller);
+            uint256 toOther = balance(swap.terms.asset, elsewhere(swap));
             uint256 all = swap.terms.amount + swap.extra;
-            vm.assertEq(held(swap) + toBuyer + toSeller, all, "money got lost or came from nowhere");
+            vm.assertEq(held(swap) + toBuyer + toSeller + toOther, all, "money got lost or came from nowhere");
             require(!(swap.aIsPublic && swap.bIsPublic), "both sides took the payment");
             require(toBuyer == 0 || swap.aIsPublic, "the buyer got money without publishing a");
             require(toSeller == 0 || swap.bIsPublic, "the seller got money without publishing b");
@@ -165,7 +178,8 @@ contract Players is Swaps {
                 swap.escrow.payout(swap.terms);
             }
             vm.assertEq(held(swap), 0, "left in the escrow");
-            vm.assertEq(balance(swap.terms.asset, winner(swap)), swap.terms.amount + swap.extra, "all to one side");
+            uint256 paid = balance(swap.terms.asset, winner(swap)) + balance(swap.terms.asset, elsewhere(swap));
+            vm.assertEq(paid, swap.terms.amount + swap.extra, "all to one side");
         }
     }
 
@@ -200,6 +214,11 @@ contract Players is Swaps {
         return swap.aIsPublic ? swap.terms.buyer : swap.terms.seller;
     }
 
+    /// Another address of the winner. No issuer ever freezes it.
+    function elsewhere(Swap storage swap) private view returns (address) {
+        return address(uint160(swap.terms.buyer) + 0x20000);
+    }
+
     function held(Swap storage swap) private view returns (uint256) {
         return balance(swap.terms.asset, address(swap.escrow));
     }
@@ -223,19 +242,20 @@ contract InvariantTest {
 
     Players private players = new Players();
 
-    /// These two tell Forge what to call at random: nothing but the nine actions of the players.
+    /// These two tell Forge what to call at random: nothing but the ten actions of the players.
     function targetContracts() external view returns (address[] memory targets) {
         targets = new address[](1);
         targets[0] = address(players);
     }
 
     function targetSelectors() external view returns (FuzzSelector[] memory targets) {
-        bytes4[9] memory actions = [
+        bytes4[10] memory actions = [
             Players.open.selector,
             Players.ready.selector,
             Players.claim.selector,
             Players.refund.selector,
             Players.payout.selector,
+            Players.payoutTo.selector,
             Players.wait_.selector,
             Players.pause.selector,
             Players.freeze.selector,

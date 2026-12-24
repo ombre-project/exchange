@@ -40,7 +40,7 @@ contract EscrowFactory {
         if (block.timestamp < minOpenTime || block.timestamp > maxOpenTime) revert NotInTime();
         if (
             terms.seller == address(0) || terms.amount == 0 || terms.buyerKey == 0 || terms.sellerKey == 0
-                || terms.buyerKey == terms.sellerKey || terms.t1 == 0 || terms.t2 <= terms.t1
+                || terms.buyerKey == terms.sellerKey || terms.t1 == 0 || terms.t2 <= terms.t1 || terms.dealId == 0
         ) revert BadTerms();
         if (msg.value != (terms.asset == address(0) ? terms.amount : 0)) revert WrongPayment();
         escrow = escrowOf(terms);

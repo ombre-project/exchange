@@ -7,13 +7,22 @@ import {EscrowFactory} from "../src/EscrowFactory.sol";
 import {Terms} from "../src/Terms.sol";
 import {Swaps} from "./Swaps.sol";
 import {Textbook} from "./Textbook.sol";
-import {BonusOnTransfer, FeeOnTransfer, LyingToken, PoliteToken, RebasingToken, Token, Usdt} from "./Tokens.sol";
+import {
+    BonusOnTransfer,
+    FeeOnTransfer,
+    LyingToken,
+    PoliteToken,
+    RebasingToken,
+    RestlessToken,
+    Token,
+    Usdt
+} from "./Tokens.sol";
 import {Vectors} from "./Vectors.sol";
 
 contract OpeningTest is Swaps {
     /// The compiler makes the same code on every computer. Whoever creates or checks a factory can compare this hash.
     function test_the_compiled_code_is_the_expected_one() external pure {
-        bytes32 expected = 0x9204a04581136c8a146e565cf73ac595cfbbfa8f956fe0790b164d0512362e74;
+        bytes32 expected = 0x74c44644edbd18494fac866f697549f31fe870b5962446242f5e5fbb1018b5dd;
         vm.assertEq(keccak256(type(EscrowFactory).creationCode), expected, "code of the factory");
     }
 
@@ -105,7 +114,7 @@ contract OpeningTest is Swaps {
     }
 
     function test_senseless_terms_are_refused() external {
-        for (uint256 i = 0; i < 9; ++i) {
+        for (uint256 i = 0; i < 10; ++i) {
             Terms memory terms = newTerms(ETH, 1000);
             if (i == 0) terms.seller = address(0);
             if (i == 1) terms.amount = 0;
@@ -116,6 +125,7 @@ contract OpeningTest is Swaps {
             if (i == 6) terms.t2 = terms.t1;
             if (i == 7) terms.t2 = terms.t1 - 1;
             if (i == 8) (terms.t1, terms.t2) = (0, 0);
+            if (i == 9) terms.dealId = 0;
             fund(terms);
             vm.expectRevert(EscrowFactory.BadTerms.selector);
             openAs(buyer, terms);
@@ -150,18 +160,19 @@ contract OpeningTest is Swaps {
         withFee.setFee(1);
         RebasingToken rounds = new RebasingToken();
         rounds.rebase(103);
-        address[7] memory assets = [
+        address[8] memory assets = [
             address(withFee), // takes 0.01% of 1,000,000
             address(new LyingToken()),
             address(rounds), // 1,000,000 become 999,999
             address(new FeeOnTransfer()),
             address(new BonusOnTransfer()),
+            address(new RestlessToken()),
             address(0xC0DE1E55), // no contract
             address(factory) // a contract, but no token
         ];
         for (uint256 i = 0; i < assets.length; ++i) {
             Terms memory terms = newTerms(assets[i], 1_000_000);
-            if (i < 5) fund(terms);
+            if (i < 6) fund(terms);
             vm.expectRevert(EscrowFactory.WrongPayment.selector);
             openAs(buyer, terms);
             vm.assertEq(factory.escrowOf(terms).code.length, 0, "no escrow is left behind");
@@ -292,6 +303,8 @@ contract TimeTest is Swaps {
             );
             vm.assertEq(works(buyer, address(escrow), abi.encodeCall(escrow.ready, (terms))), moment.canReady, where);
             require(!works(STRANGER, address(escrow), abi.encodeCall(escrow.payout, (terms))), where);
+            require(!works(buyer, address(escrow), abi.encodeCall(escrow.payoutTo, (terms, STRANGER))), where);
+            require(!works(seller, address(escrow), abi.encodeCall(escrow.payoutTo, (terms, STRANGER))), where);
             Escrow.Side side = moment.canClaim ? Escrow.Side.Seller : Escrow.Side.Buyer;
             vm.assertEq(uint256(escrow.turn(terms)), uint256(side), where);
         }
@@ -353,6 +366,8 @@ contract TimeTest is Swaps {
                 require(!works(STRANGER, address(escrow), abi.encodeCall(escrow.refund, (terms, A))), "refund");
                 require(!works(buyer, address(escrow), abi.encodeCall(escrow.ready, (terms))), "ready");
                 require(!works(STRANGER, address(escrow), abi.encodeCall(escrow.payout, (terms))), "payout");
+                bytes memory elsewhere = abi.encodeCall(escrow.payoutTo, (terms, STRANGER));
+                require(!works(i == 0 ? seller : buyer, address(escrow), elsewhere), "payoutTo");
             }
             vm.assertEq(seller.balance + buyer.balance, 1000 * (i + 1), "paid once");
         }
@@ -412,11 +427,12 @@ contract SecretTest is Swaps, Vectors {
         Escrow escrow = open(terms);
         for (uint256 i = 0; i < 9; ++i) {
             Terms memory other = changed(terms, i);
-            bytes[5] memory calls = [
+            bytes[6] memory calls = [
                 abi.encodeCall(escrow.claim, (other, B)),
                 abi.encodeCall(escrow.refund, (other, A)),
                 abi.encodeCall(escrow.ready, (other)),
                 abi.encodeCall(escrow.payout, (other)),
+                abi.encodeCall(escrow.payoutTo, (other, STRANGER)),
                 abi.encodeCall(escrow.turn, (other))
             ];
             for (uint256 j = 0; j < calls.length; ++j) {
@@ -439,11 +455,26 @@ contract SecretTest is Swaps, Vectors {
             require(!works(senders[i], address(shared), abi.encodeCall(shared.claim, (terms, B))), "claim");
             require(!works(senders[i], address(shared), abi.encodeCall(shared.refund, (terms, A))), "refund");
             require(!works(senders[i], address(shared), abi.encodeCall(shared.payout, (terms))), "payout");
-            if (i == 3) continue;
-            require(!works(senders[i], address(shared), abi.encodeCall(shared.start, ())), "start the shared code");
+            bytes memory elsewhere = abi.encodeCall(shared.payoutTo, (terms, STRANGER));
+            require(!works(senders[i], address(shared), elsewhere), "payoutTo");
             require(!works(senders[i], address(escrow), abi.encodeCall(escrow.start, ())), "start again");
+            if (i == 3) continue; // the factory has no code that would do the next one
+            require(!works(senders[i], address(shared), abi.encodeCall(shared.start, ())), "start the shared code");
         }
         expectState(shared, Escrow.State.None);
+    }
+
+    /// Not even the factory could start an escrow again, in any state, and so give it a new opening time.
+    function test_an_escrow_starts_only_once() external {
+        for (uint256 i = 0; i < 4; ++i) {
+            Terms memory terms = newTerms(ETH, 1000);
+            Escrow escrow = i == 1 || i == 2 ? openAndReady(terms) : open(terms);
+            if (i == 2) escrow.claim(terms, B);
+            if (i == 3) escrow.refund(terms, A);
+            vm.expectRevert(Escrow.NotNow.selector);
+            vm.prank(address(factory));
+            escrow.start();
+        }
     }
 
     /// ETH sent to an escrow by mistake comes back at once.

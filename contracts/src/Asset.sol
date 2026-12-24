@@ -9,11 +9,14 @@ interface IERC20 {
 
 /// Moves ETH and tokens. The asset 0 stands for ETH. Nothing in here reverts: the caller sees whether it worked.
 library Asset {
-    /// What `owner` has. A token that does not answer counts as 0.
-    function balance(address asset, address owner) internal returns (uint256) {
+    /// What `owner` has. A token that does not answer counts as 0, and so does one that tries to change something.
+    function balance(address asset, address owner) internal view returns (uint256 amount) {
         if (asset == address(0)) return owner.balance;
-        (bool success, uint256 size, uint256 word) = _call(asset, 0, abi.encodeCall(IERC20.balanceOf, (owner)));
-        return success && size >= 32 ? word : 0;
+        bytes memory data = abi.encodeCall(IERC20.balanceOf, (owner));
+        assembly ("memory-safe") {
+            let success := staticcall(gas(), asset, add(data, 32), mload(data), 0, 32)
+            if and(success, gt(returndatasize(), 31)) { amount := mload(0) }
+        }
     }
 
     function transfer(address asset, address to, uint256 amount) internal returns (bool) {

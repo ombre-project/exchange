@@ -34,17 +34,23 @@ A swap takes about 40 minutes when both sides are online. [docs/protocol.md](doc
 
 ## What it cannot protect you from
 
-- **Being offline.** See the warning at the top. The deadline for the one who pays with ETH or a stablecoin is 30
-  hours after the payment was locked. The one who pays with OMB has 56 hours. After that, the OMB comes back only
-  when the other one has taken the payment back.
+- **Being offline.** See the warning at the top. The one who pays with ETH or a stablecoin must be back within 30 hours
+  after the payment was locked, and the one who pays with OMB within 48. After that, the OMB comes back only when the
+  other one has taken the payment back. Do not count on these hours: if Arbitrum One stops working in the meantime,
+  there is [much less time](docs/protocol.md#6-time-limits-on-arbitrum-one).
 - **A freeze by the issuer.** The companies behind USDC and USDT can freeze any address, including the contract of
   your swap or your own. The issuer of USDS cannot do that today, but it can change the token's contract.
-- **Arbitrum One itself.** Its Security Council can change that network at any time. In April 2026 it used this power
-  to [freeze 30,766 stolen ETH](https://forum.arbitrum.foundation/t/security-council-emergency-action-21-04-2026/30803).
+- **Arbitrum One itself.** Its Security Council can change that network at any time. In 2026 it used this power twice to
+  freeze stolen coins, in
+  [April](https://forum.arbitrum.foundation/t/security-council-emergency-action-21-04-2026/30803) and
+  [October](https://forum.arbitrum.foundation/t/security-council-emergency-action-30-10-2026/31625).
 - **A rewritten Ombre chain.** Waiting for 20 blocks makes it harder to undo an OMB payment. It does not make it
-  impossible.
-- **Public data on Arbitrum One.** Everybody can see the amounts, addresses and times there.
-- **Price changes.** The one who pays with ETH or a stablecoin can still back out for up to 30 hours.
+  impossible. **While few people mine Ombre, somebody with rented computers can undo even more blocks.** Keep swaps
+  small until the network has grown.
+- **Curious eyes.** Everybody can see the amounts, addresses and times on Arbitrum One. Whoever pays with OMB also shows
+  the other one the main address of the wallet and some of the coins in it. Use a separate wallet for swaps.
+- **Price changes.** The one who pays with ETH or a stablecoin can still back out for up to 30 hours. If you offer OMB
+  for sale, everybody who accepts gets this choice for nothing.
 
 ## Build and test
 
