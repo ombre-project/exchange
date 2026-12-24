@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/swap-keys"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97" # the oldest version this was tested with; rust-toolchain.toml names the one to use
+license = "BSD-3-Clause"
+repository = "https://sourceforge.net/p/ombre/exchange/"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(curve25519_dalek_backend, values("serial"))'] }
+
+[profile.release]
+overflow-checks = true

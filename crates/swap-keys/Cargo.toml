@@ -1,0 +1,19 @@
+[package]
+name = "swap-keys"
+description = "Keys, proofs and addresses for Ombre Exchange swaps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# 5.1.0 is the oldest version to accept: it fixes RUSTSEC-2026-0620 and adds the public-key check used here.
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
+getrandom = "0.4"
+sha3 = { version = "0.11", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.9", default-features = false }
+
+[lints]
+workspace = true

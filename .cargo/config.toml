@@ -1,0 +1,7 @@
+# Use curve25519-dalek's plain arithmetic on every machine. Otherwise the library chooses between several versions of
+# it by the CPU that it finds, and the one for AVX-512 could give wrong results before 5.1.0 (RUSTSEC-2026-0620).
+# A swap needs only a handful of these operations, so speed does not matter. A RUSTFLAGS variable replaces this
+# setting; swap-keys then refuses to compile.
+[build]
+rustflags = ['--cfg', 'curve25519_dalek_backend="serial"']
+rustdocflags = ['--cfg', 'curve25519_dalek_backend="serial"']

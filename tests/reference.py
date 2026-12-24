@@ -1,0 +1,387 @@
+#!/usr/bin/env python3.15
+# /// script
+# requires-python = ">=3.15"
+# dependencies = []
+# ///
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# A second implementation of what crates/swap-keys does, written from docs/protocol.md in plain Python: curve points,
+# hashes, deals, proofs and addresses. It shares no code with the Rust library. It is slow, and it does not protect
+# secrets, so it is only for tests.
+#
+# Both implementations check the same file, tests/vectors.txt:
+#   - this script computes every value in the file again and compares it;
+#   - crates/swap-keys/tests/vectors.rs does the same with the Rust library.
+# The script also checks the token addresses in docs/protocol.md, whose capital letters are a checksum (EIP-55).
+#
+# Run from the repository folder:
+#   python3.15 tests/reference.py             checks tests/vectors.txt and docs/protocol.md
+#   python3.15 tests/reference.py --write     writes tests/vectors.txt again; the result is always the same
+import sys
+
+if sys.version_info < (3, 15):
+    sys.exit(f"reference.py needs Python 3.15 or newer; this is Python {sys.version.split()[0]}.")
+import re, struct
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VECTORS = ROOT / "tests" / "vectors.txt"
+PROTOCOL = ROOT / "docs" / "protocol.md"
+
+# ------------------------------------------------------------------ Keccak-256
+# The original Keccak padding (0x01). hashlib's sha3_256 is a different hash: it pads with 0x06.
+ROUND_CONSTANTS = (
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000, 0x000000000000808B,
+    0x0000000080000001, 0x8000000080008081, 0x8000000000008009, 0x000000000000008A, 0x0000000000000088,
+    0x0000000080008009, 0x000000008000000A, 0x000000008000808B, 0x800000000000008B, 0x8000000000008089,
+    0x8000000000008003, 0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008)
+ROTATIONS = ((0, 36, 3, 41, 18), (1, 44, 10, 45, 2), (62, 6, 43, 15, 61), (28, 55, 25, 21, 56), (27, 20, 39, 8, 14))
+MASK = 2**64 - 1
+
+def rotate(lane: int, bits: int) -> int:
+    return (lane << bits | lane >> (64 - bits)) & MASK
+
+def permute(a: list[list[int]]) -> list[list[int]]:
+    for constant in ROUND_CONSTANTS:
+        c = [a[x][0] ^ a[x][1] ^ a[x][2] ^ a[x][3] ^ a[x][4] for x in range(5)]
+        d = [c[(x + 4) % 5] ^ rotate(c[(x + 1) % 5], 1) for x in range(5)]
+        b = [[0] * 5 for _ in range(5)]
+        for x in range(5):
+            for y in range(5):
+                b[y][(2 * x + 3 * y) % 5] = rotate(a[x][y] ^ d[x], ROTATIONS[x][y])
+        a = [[b[x][y] ^ (~b[(x + 1) % 5][y] & b[(x + 2) % 5][y] & MASK) for y in range(5)] for x in range(5)]
+        a[0][0] ^= constant
+    return a
+
+def keccak256(data: bytes) -> bytes:
+    rate = 136
+    padded = bytearray(data + b"\x01" + bytes(-(len(data) + 1) % rate))
+    padded[-1] |= 0x80
+    a = [[0] * 5 for _ in range(5)]
+    for start in range(0, len(padded), rate):
+        for i, lane in enumerate(struct.unpack_from("<17Q", padded, start)):
+            a[i % 5][i // 5] ^= lane
+        a = permute(a)
+    return struct.pack("<4Q", *(a[i][0] for i in range(4)))
+
+# ------------------------------------------------------------------ Ed25519, in plain (x, y) coordinates
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, -1, P) % P
+IDENTITY = (0, 1)
+
+def add(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int]:
+    (x1, y1), (x2, y2) = a, b
+    k = D * x1 * x2 * y1 * y2 % P
+    return ((x1 * y2 + y1 * x2) * pow(1 + k, -1, P) % P, (y1 * y2 + x1 * x2) * pow(1 - k, -1, P) % P)
+
+def multiply(n: int, point: tuple[int, int]) -> tuple[int, int]:
+    result = IDENTITY
+    while n:
+        if n & 1:
+            result = add(result, point)
+        point, n = add(point, point), n >> 1
+    return result
+
+def negate(point: tuple[int, int]) -> tuple[int, int]:
+    return -point[0] % P, point[1]
+
+def encode(point: tuple[int, int]) -> bytes:
+    return (point[1] | (point[0] & 1) << 255).to_bytes(32, "little")
+
+def solve_x(y: int, sign: int) -> int | None:
+    """The x with the given lowest bit for which (x, y) is on the curve, or None."""
+    square = (y * y - 1) * pow(D * y * y + 1, -1, P) % P
+    x = pow(square, (P + 3) // 8, P)
+    if x * x % P != square:
+        x = x * pow(2, (P - 1) // 4, P) % P
+    if x * x % P != square:
+        return None
+    return -x % P if x & 1 != sign else x
+
+def decode(data: bytes) -> tuple[int, int] | None:
+    """A usable public key, or None: canonical, on the curve, not the identity, no small-order part."""
+    number = int.from_bytes(data, "little")
+    y, sign = number & 2**255 - 1, number >> 255
+    if y >= P or (x := solve_x(y, sign)) is None or encode((x, y)) != data:
+        return None
+    return (x, y) if (x, y) != IDENTITY and multiply(L, (x, y)) == IDENTITY else None
+
+BASE = (solve_x(4 * pow(5, -1, P) % P, 0), 4 * pow(5, -1, P) % P)
+
+# ------------------------------------------------------------------ Words, deals and proofs (docs/protocol.md)
+def word(n: int) -> bytes:
+    return n.to_bytes(32, "big")
+
+def tag(name: str) -> bytes:
+    return name.encode("ascii").ljust(32, b"\0")
+
+def hash_to_scalar(data: bytes) -> int:
+    return int.from_bytes(keccak256(data), "little") % L
+
+NETWORKS = {   # name: number in a deal, hash of block 0, first byte of an address
+    "mainnet": (1, "2332d5cb4390d0b05b54181b2ee43784092ec963cb417d5c291df69e68832a26", 7),
+    "testnet": (2, "d482cf7fd283590e41da304e6b5c539be31449a59e1c8dcdbf44287eb87f0a1b", 85),
+    "stagenet": (3, "2c6413edda8886b2d0ee333c9bd5ea126d29686421a0725edc82299831973044", 109),
+    "regtest": (4, "2332d5cb4390d0b05b54181b2ee43784092ec963cb417d5c291df69e68832a26", 7),
+}
+ROLES = {"buyer": 1, "seller": 2}
+DEAL_FIELDS = ("network", "omb_amount", "omb_confirmations", "chain_id", "factory", "asset", "asset_amount", "buyer",
+               "seller", "t1_seconds", "t2_seconds", "buyer_nonce", "seller_nonce")
+
+def deal_id(deal: dict[str, str]) -> bytes:
+    number, genesis, _ = NETWORKS[deal["network"]]
+    words = [tag("Ombre Exchange v1 deal"), word(number), bytes.fromhex(genesis)]
+    for field in DEAL_FIELDS[1:]:
+        text = deal[field]
+        if field in ("factory", "asset", "buyer", "seller"):
+            words.append(bytes(12) + bytes.fromhex(text))
+        elif field.endswith("nonce"):
+            words.append(bytes.fromhex(text))
+        else:
+            words.append(word(int(text)))
+    return keccak256(b"".join(words))
+
+def challenge(role: str, deal: bytes, key: bytes, r: bytes) -> int:
+    return hash_to_scalar(tag("Ombre Exchange v1 proof") + word(ROLES[role]) + deal + key + r)
+
+def prove(secret: int, nonce: int, role: str, deal: bytes) -> bytes:
+    r = encode(multiply(nonce, BASE))
+    z = (nonce + challenge(role, deal, encode(multiply(secret, BASE)), r) * secret) % L
+    return r + z.to_bytes(32, "little")
+
+def proof_is_valid(proof: bytes, role: str, deal: bytes, key: bytes) -> bool:
+    point, r, z = decode(key), proof[:32], int.from_bytes(proof[32:], "little")
+    if point is None or z >= L:
+        return False
+    expected = add(multiply(z, BASE), negate(multiply(challenge(role, deal, key, r), point)))
+    return expected != IDENTITY and encode(expected) == r
+
+# ------------------------------------------------------------------ Addresses
+DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+DIGITS_FOR_BYTES = (0, 2, 3, 5, 6, 7, 9, 10, 11)
+
+def base58(data: bytes) -> str:
+    text = ""
+    for start in range(0, len(data), 8):
+        block = data[start:start + 8]
+        number, digits = int.from_bytes(block, "big"), ""
+        for _ in range(DIGITS_FOR_BYTES[len(block)]):
+            number, digit = divmod(number, 58)
+            digits = DIGITS[digit] + digits
+        text += digits
+    return text
+
+def address(network: str, spend_key: bytes, view_key: bytes) -> str:
+    data = bytes([NETWORKS[network][2]]) + spend_key + view_key
+    return base58(data + keccak256(data)[:4])
+
+# ------------------------------------------------------------------ The vectors
+HEADER = """\
+# Test vectors for the keys of Ombre Exchange. tests/reference.py wrote this file and checks it; the Rust library
+# checks it too (crates/swap-keys/tests/vectors.rs). Every secret in it is public: never use one for real money.
+#
+# One vector per line, fields separated by spaces. Points, proofs and wallet keys are in Ombre's little-endian bytes;
+# secrets are uint256 words, big-endian, the way the escrow contract takes them.
+#   share <secret> <public key> <commitment>
+#   bad-secret <word> <reason>
+#   bad-point <public key> <reason>
+#   deal <name> <network> <OMB amount> <confirmations> <chain ID> <factory> <asset> <asset amount> <buyer> <seller>
+#        <T1> <T2> <buyer nonce> <seller nonce> <deal ID>
+#   proof <deal name> <role> <public key> <proof>
+#   bad-proof <deal name> <role> <public key> <proof> <reason>
+#   joint <buyer secret> <seller secret> <buyer view secret> <seller view secret> <wallet spend key>
+#         <wallet view key> <mainnet address> <testnet address> <stagenet address>
+"""
+
+# Test wallets from Ombre's own tests (tests/ombre/commit-3.12b-check.py), which compare them with the real wallet:
+# spend key, view key, mainnet address. The first three joint vectors add up to these keys.
+OMBRE_WALLETS = (
+    ("06275b735fc5f0a161bf7ad8fd329d0d97c7af986438e062f65b343aadd88401",
+     "6ac76b122811e1bf0c86b03b0404dde2aba02d34c337faf6f6369c55631a4703",
+     "2EsaHd6Ms1GaLQXRMXP3BRG9NfeSLRM9KhrwSqNXpJQ1KfWDpuzn5P8Q7w5hWGAxh3fbVVVWUZRjAJDc8LQbMdHgEEJhRMH"),
+    ("79aa866cd168bb19ca02c87f7841593c7ef7789cd063191f3c91d5a17e153f03",
+     "0a4559cbed7f7d1ee03ddbb4a13b35be2a06c02ba8202257afa71fa806c59204",
+     "2CnXqerUyPCLffSbJFfSVC5nXo28L5tVWUpqDi4DR2sEFmetPGJBT1vi4wgv8Z1zMUDFVyM1fjxtLWbrZWK85uvxVZzqJFE"),
+    ("64918950b2ccc42497090c09927648fe184b1bb6d898c47802f6063544c7070a",
+     "fef79b7b27448b65c5eeb807269d7d660481f902551c1816c1a21f0017cea307",
+     "2KexEMesrjK1132CNH8j9JYorpTtzc5aQcGe5NAWt4Cj6s9znfzo44gWw3BShQpqUXBG5vo5UXLViXQfsgo3KR5fFMPaohD"),
+)
+
+def sample(name: str, i: int) -> int:
+    """Number i of a fixed, random-looking series from 1 to L - 1."""
+    return int.from_bytes(keccak256(f"Ombre Exchange test vector {name} {i}".encode()), "big") % (L - 1) + 1
+
+def small_order_points() -> list[tuple[int, int]]:
+    """The 8 points whose order divides 8, the identity first."""
+    y = 2
+    while (x := solve_x(y, 0)) is None or multiply(4, multiply(L, (x, y))) == IDENTITY:
+        y += 1
+    generator = multiply(L, (x, y))
+    return [multiply(i, generator) for i in range(8)]
+
+def vector_lines() -> list[str]:
+    lines = []
+
+    secrets = {1, 2, 3, L - 2, L - 1}
+    secrets |= {2**k + offset for k in (8, 16, 32, 64, 127, 128, 192, 248, 251, 252) for offset in (-1, 0, 1)}
+    for secret in sorted(secrets) + [sample("share", i) for i in range(64)]:
+        key = encode(multiply(secret, BASE))
+        lines.append(f"share {word(secret).hex()} {key.hex()} {keccak256(key).hex()}")
+
+    for secret, reason in ((0, "zero"), (L, "L"), (L + 1, "L+1"), (2 * L, "2L"), (2 * L + 1, "2L+1"), (P - 1, "p-1"),
+                           (P, "p"), (P + 1, "p+1"), (2**255 - 1, "2^255-1"), (2**255, "2^255"),
+                           (2**256 - 1, "2^256-1")):
+        lines.append(f"bad-secret {word(secret).hex()} {reason}")
+
+    good = multiply(sample("point", 0), BASE)
+    small = small_order_points()
+    for i, point in enumerate(small):
+        lines.append(f"bad-point {encode(point).hex()} small-order-{i}")
+    for i, point in enumerate(small[1:], 1):
+        lines.append(f"bad-point {encode(add(good, point)).hex()} good-point-plus-small-order-{i}")
+    for y in range(P, 2**255):
+        for sign in (0, 1):
+            lines.append(f"bad-point {(y | sign << 255).to_bytes(32, 'little').hex()} y-is-p+{y - P}-sign-{sign}")
+    for y, name in ((1, "1"), (P - 1, "p-1")):
+        lines.append(f"bad-point {(y | 1 << 255).to_bytes(32, 'little').hex()} negative-zero-x-at-y-{name}")
+    y = off_curve = 0
+    while off_curve < 8:
+        y += 1
+        if solve_x(y, 0) is None:
+            lines.append(f"bad-point {y.to_bytes(32, 'little').hex()} not-on-the-curve")
+            off_curve += 1
+
+    def evm(name: str) -> str:
+        return keccak256(name.encode())[12:].hex()
+    def nonce(name: str) -> str:
+        return keccak256(f"nonce {name}".encode()).hex()
+    usual = dict(omb_confirmations="20", chain_id="42161", factory=evm("factory"), buyer=evm("buyer"),
+                 seller=evm("seller"), t1_seconds="108000", t2_seconds="201600")
+    deals = {
+        "eth": dict(usual, network="regtest", omb_amount="250000000000", asset="00" * 20,
+                    asset_amount="10000000000000000"),
+        "usdc": dict(usual, network="mainnet", omb_amount="1000000000001", asset=evm("6 decimals"),
+                     asset_amount="1000000"),
+        "dai": dict(usual, network="testnet", omb_amount="999999999", asset=evm("18 decimals"),
+                    asset_amount="123456789012345678901"),
+        "smallest": dict(usual, network="stagenet", omb_amount="1", omb_confirmations="10", chain_id="1",
+                         factory="00" * 19 + "01", asset="00" * 20, asset_amount="1", buyer="00" * 19 + "02",
+                         seller="00" * 19 + "03", t1_seconds="1", t2_seconds="2"),
+        "largest": dict(usual, network="mainnet", omb_amount=str(2**64 - 1), omb_confirmations=str(2**32 - 1),
+                        chain_id=str(2**64 - 1), factory="ff" * 20, asset="ff" * 20, asset_amount=str(2**128 - 1),
+                        buyer="ff" * 20, seller="ff" * 20, t1_seconds=str(2**32 - 2), t2_seconds=str(2**32 - 1)),
+    }
+    ids = {}
+    for name, deal in deals.items():
+        deal |= dict(buyer_nonce=nonce(f"{name} buyer"), seller_nonce=nonce(f"{name} seller"))
+        ids[name] = deal_id(deal)
+        lines.append(f"deal {name} {' '.join(deal[field] for field in DEAL_FIELDS)} {ids[name].hex()}")
+
+    for i, (name, role) in enumerate((name, role) for name in deals for role in ROLES):
+        secret = sample("prover", i)
+        key, proof = encode(multiply(secret, BASE)), prove(secret, sample("nonce", i), role, ids[name])
+        lines.append(f"proof {name} {role} {key.hex()} {proof.hex()}")
+        if i:
+            continue
+        r, z = proof[:32], int.from_bytes(proof[32:], "little")
+        other = encode(multiply(sample("prover", 1), BASE))
+        torsion = encode(add(multiply(sample("nonce", 0), BASE), small[4]))
+        for bad_name, bad_role, bad_key, bad_proof, reason in (
+                (name, "seller", key, proof, "other-role"),
+                ("usdc", role, key, proof, "other-deal"),
+                (name, role, other, proof, "other-key"),
+                (name, role, key, r + (z + L).to_bytes(32, "little"), "z-plus-L"),
+                (name, role, key, r + ((z + 1) % L).to_bytes(32, "little"), "z-plus-1"),
+                (name, role, key, r + (-z % L).to_bytes(32, "little"), "minus-z"),
+                (name, role, key, torsion + proof[32:], "R-plus-small-order"),
+                (name, role, key, encode(IDENTITY) + (challenge(role, ids[name], key, encode(IDENTITY)) * secret % L)
+                 .to_bytes(32, "little"), "R-is-the-identity"),
+                (name, role, key, bytes(64), "zeros")):
+            lines.append(f"bad-proof {bad_name} {bad_role} {bad_key.hex()} {bad_proof.hex()} {reason}")
+
+    for i in range(8):
+        buyer, buyer_view = sample("buyer", i), sample("buyer view", i)
+        if i < len(OMBRE_WALLETS):
+            spend, view = (int.from_bytes(bytes.fromhex(key), "little") for key in OMBRE_WALLETS[i][:2])
+        else:
+            spend, view = (buyer + sample("seller", i)) % L, (buyer_view + sample("seller view", i)) % L
+        shares = (buyer, (spend - buyer) % L, buyer_view, (view - buyer_view) % L)
+        spend_key, view_key = (encode(multiply(n, BASE)) for n in (spend, view))
+        addresses = [address(network, spend_key, view_key) for network in ("mainnet", "testnet", "stagenet")]
+        if i < len(OMBRE_WALLETS) and addresses[0] != OMBRE_WALLETS[i][2]:
+            sys.exit(f"reference.py is wrong: Ombre's test wallet {i} gives {addresses[0]}")
+        lines.append(" ".join(["joint", *(word(share).hex() for share in shares), spend.to_bytes(32, "little").hex(),
+                               view.to_bytes(32, "little").hex(), *addresses]))
+    return lines
+
+# ------------------------------------------------------------------ The checks
+def check_self() -> int:
+    """Values that everybody can look up, so that both implementations cannot share one mistake."""
+    known = (
+        (keccak256(b"").hex(), "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"),
+        (keccak256(b"abc").hex(), "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"),
+        (keccak256(b"transfer(address,uint256)").hex()[:8], "a9059cbb"),
+        (encode(BASE).hex(), "58" + "66" * 31),
+        # RFC 8032, section 7.1, test 1: the scalar is the clamped first half of SHA-512 of the seed
+        (encode(multiply(0x4FE94D9006F020A5A3C080D96827FFFD3C010AC0F12E7A42CB33284F86837C30, BASE)).hex(),
+         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+    )
+    for got, expected in known:
+        if got != expected:
+            sys.exit(f"reference.py is wrong: got {got}, expected {expected}")
+    if multiply(L, BASE) != IDENTITY or len({encode(point) for point in small_order_points()}) != 8:
+        sys.exit("reference.py is wrong: the group orders do not fit")
+    return len(known) + 2
+
+def check_vectors() -> int:
+    """Compares the file with fresh values, then judges the bad lines and the proofs by the rules, not by the list."""
+    if not VECTORS.is_file():
+        sys.exit(f"{VECTORS} is missing; --write makes it")
+    text = VECTORS.read_text()
+    if text != HEADER + "".join(line + "\n" for line in vector_lines()):
+        sys.exit("tests/vectors.txt differs from what this script computes")
+    lines = [line.split() for line in text.splitlines() if not line.startswith("#")]
+    ids = {line[1]: bytes.fromhex(line[-1]) for line in lines if line[0] == "deal"}
+    for kind, *fields in lines:
+        match kind:
+            case "bad-secret":
+                wrong = 0 < int(fields[0], 16) < L
+            case "bad-point":
+                wrong = decode(bytes.fromhex(fields[0])) is not None
+            case "proof" | "bad-proof":
+                name, role, key, proof = fields[:4]
+                valid = proof_is_valid(bytes.fromhex(proof), role, ids[name], bytes.fromhex(key))
+                wrong = valid != (kind == "proof")
+            case "share":
+                wrong = decode(bytes.fromhex(fields[1])) is None
+            case _:
+                wrong = False
+        if wrong:
+            sys.exit(f"tests/vectors.txt has a line that breaks its own rule: {kind} {' '.join(fields)}")
+    return len(lines)
+
+def check_token_addresses() -> int:
+    """The capital letters of an EVM address are a checksum, so a mistyped address shows up here."""
+    found = re.findall(r"0x[0-9a-fA-F]{40}\b", PROTOCOL.read_text())
+    for text in found:
+        lower = text[2:].lower()
+        digest = keccak256(lower.encode()).hex()
+        if text[2:] != "".join(c.upper() if int(d, 16) >= 8 else c for c, d in zip(lower, digest)):
+            sys.exit(f"docs/protocol.md: {text} has a wrong checksum")
+    if not found:
+        sys.exit("docs/protocol.md lists no token address")
+    return len(found)
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--write"]:
+        check_self()
+        VECTORS.write_text(HEADER + "".join(line + "\n" for line in vector_lines()))
+        print(f"wrote {VECTORS.relative_to(ROOT)}")
+    elif sys.argv[1:]:
+        sys.exit("usage: python3.15 tests/reference.py [--write]")
+    else:
+        counts = {"known values": check_self(), "vectors": check_vectors(), "token addresses": check_token_addresses()}
+        print(", ".join(f"{count} {name}" for name, count in counts.items()))
+        print(f"PASS {sum(counts.values())} checks")
