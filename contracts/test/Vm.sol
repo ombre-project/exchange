@@ -17,6 +17,7 @@ interface Vm {
     function assertEq(bytes32 got, bytes32 expected, string calldata what) external pure;
     function assertEq(bool got, bool expected, string calldata what) external pure;
     function clearMockedCalls() external;
+    function computeCreateAddress(address creator, uint256 nonce) external pure returns (address);
     function deal(address who, uint256 balance) external;
     function expectEmit(address emitter) external;
     function expectRevert() external;
@@ -24,6 +25,7 @@ interface Vm {
     function expectRevert(bytes calldata reason) external;
     function mockCall(address target, bytes calldata start, bytes calldata answer) external;
     function mockCallRevert(address target, bytes calldata start, bytes calldata answer) external;
+    function parseBytes(string calldata text) external pure returns (bytes memory);
     function parseBytes32(string calldata text) external pure returns (bytes32);
     function parseUint(string calldata text) external pure returns (uint256);
     function prank(address sender) external;

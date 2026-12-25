@@ -1,7 +1,8 @@
 # The Ombre Exchange protocol, version 1
 
-This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4, and
-`contracts` implements section 5. The program that follows sections 6 to 9 is the next step.
+This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4,
+`contracts` implements section 5, and `crates/swap-engine` decides everything as sections 6 to 9 say. The engine has no
+connection to a real network yet.
 
 ## 1. The idea
 
@@ -96,8 +97,17 @@ A claim or refund carries the spend share as a `uint256`. That is big-endian, wh
 little-endian bytes. Whoever reads a published share checks that the two shares together give the spend key of the
 joint address, and only then uses them.
 
-**Ombre's wallet does not do this check.** `generate_from_keys` of `ombre-wallet-rpc` accepts any address together with
-any keys, and answers with the address that it was given.
+**Ombre's wallet cannot replace this check.** Both sides give the joint address and its keys to `generate_from_keys` of
+`ombre-wallet-rpc`. Since Ombre's commit 3.18 (`9ce153fe7`), it refuses keys that do not belong to the address. The
+error is -1, `view secret key does not match main address` or `spend secret key does not match main address`. It then
+makes no wallet, and the open one stays open. Two gaps are left:
+
+- Whoever only watches the address has no spend key yet. The wallet then checks the view key alone, and does not notice
+  a wrong spend key in the address.
+- Older versions accept any address together with any keys, and answer with the address that they were given.
+
+So the program computes the joint address itself from the public shares and the view shares. It never takes it from the
+wallet or from the other side.
 
 ## 5. The escrow contract
 
@@ -182,6 +192,7 @@ payment there is final. All times count from the opening of the escrow. For 20 c
 | Confirmations | 20 | Monero had to undo 18 blocks in September 2025. Ten would not have been enough. |
 | Wait for 1 + 20 blocks | 21 minutes on average | 99.9% are done after 38 minutes, or 2.5 hours if the hash rate drops to a quarter |
 | The seller sends the OMB | within 1.5 hours | 30 minutes until Ethereum has finalized the escrow, and 1 hour in reserve |
+| The buyer gives up without a payment | after 1 hour and 40 minutes | 10 minutes for a payment that is on its way |
 | The buyer decides | within 4 hours | these 1.5 hours, and 2.5 hours for the blocks |
 | T1 | 30 hours | 4 hours, 30 minutes to act, 24.5 hours until a transaction can be forced in through Ethereum, and 1 hour that Arbitrum's clock may run ahead |
 | T2 | 56 hours | T1, 30 minutes to act, and the same 25.5 hours |
@@ -205,6 +216,16 @@ to force the transaction in through Ethereum. After it, everything relies on Arb
 | The buyer's `ready` or `refund` | T1 minus 25.5 hours: hour 4.5 | T1: hour 30 |
 | The seller's `claim` | T1 plus 30 minutes: hour 30.5 | T2 minus 8 hours: hour 48 |
 
+The safe deadlines are in real time. They already contain the hour that Arbitrum's clock may run ahead, so that clock
+must not be used for them. For everything else, the later one of Arbitrum's clock and the computer's own counts.
+
+**T1 and T2 must have passed for good.** Arbitrum's sequencer can undo a block until Ethereum has finalized it, and it
+can date a new block up to 24 hours back. So T1 or T2 has passed only when a final block says so. If the seller sent the
+claim earlier, a dishonest sequencer could still let the buyer refund first, and the buyer would know `b`. Only while
+Arbitrum One makes no blocks at all does the time of Ethereum's last final block count instead. The next block is then
+one that Ethereum forces in, and it cannot be dated before that. A final block is 15 to 20 minutes old, so the seller
+claims at about hour 30.3 if the buyer has disappeared.
+
 **A claim that comes too late is worse than none.** After T2 it fails, but it has published `b`. The buyer can then take
 the payment back and collect the OMB as well. So the seller sends no claim in the last 8 hours before T2, and waits for
 the buyer's refund, which publishes `a`.
@@ -218,18 +239,44 @@ Why 8 hours: in January 2022, Arbitrum One was down for about 7 hours
 
 ## 7. The steps
 
-1. Both sides exchange their addresses and random values, and compute the deal ID.
-2. Both create their shares, save them, exchange public shares, proofs and view shares, and check them. The seller
-   also proves to have the OMB (see below).
-3. The buyer opens the escrow and pays into it.
+1. The two programs exchange four messages (see below). Then both have the same deal and the same joint address. After
+   that, they send each other nothing any more. Everything else happens on the two chains.
+2. Before a side sends its keys, it saves its shares. After it has got the other side's keys, it checks them.
+3. The buyer opens the escrow and pays into it, at most 30 minutes after the agreement.
 4. The seller waits until Ethereum has finalized the opening, and checks the escrow. Its address must follow from the
-   agreed terms, it must be open, and it must hold at least the agreed amount. More is fine, because anybody can send
-   something to that address. Then the seller sends the OMB to the joint address in one payment, at most 1.5 hours after
-   the opening.
-5. The buyer waits for the confirmations, checks the payment (section 9) and calls `ready`. If there is no payment after
-   1.5 hours, or if it is not confirmed in time (section 6), the buyer refunds.
-6. The seller claims with `b`, at once.
+   agreed terms, the factory's event `Opened` must name it with these terms, it must be open, and it must hold at least
+   the agreed amount. More is fine, because anybody can send something to that address. Then the seller sends the OMB to
+   the joint address in one payment, at most 1.5 hours after the opening.
+5. The buyer waits for the confirmations, checks the payment (section 9) and calls `ready`, or refunds. The second table
+   below says when.
+6. The seller waits until Ethereum has finalized `ready`, and claims with `b`.
 7. The buyer computes the spend key `a + b mod L` and sends the OMB on to the buyer's own wallet.
+
+**The messages.** Each one starts with the byte 1 for this version, its number as one byte, the deal ID, and the
+Keccak-256 hash of the message before it. In the first message, the deal ID and the hash are zeros. Numbers are
+big-endian, except `v` and `w`, which are in Ombre's little-endian bytes. The role is 1 for the buyer and 2 for the
+seller, and a text has its length in front, in 8 bytes.
+
+| | From | Content after these 66 bytes |
+| ---: | :--- | :--- |
+| 1 | the taker | role of the taker (1 byte), OMB amount (8), token (20), token amount (16), confirmations (4), the taker's address (20) and random value (32) |
+| 2 | the maker | the maker's address (20) and random value (32), and the time by which the escrow must be open, in seconds since 1970 (8) |
+| 3 | the buyer | `A` (32), the proof for it (64) and `v` (32) |
+| 4 | the seller | `B` (32), the proof for it (64) and `w` (32), then three texts: the joint address, the main address of the seller's wallet, and the proof that the seller has the OMB |
+
+T1, T2, the factory and the networks are in no message, because each program takes them from its own settings. If the
+two programs have different ones, the deal IDs differ, and the talk ends. The buyer sends the keys first, because
+message 4 shows some of the seller's coins.
+
+**What the buyer does before T1.** The times are those for 20 confirmations.
+
+| The payment | Until 1 h 40 min | Until hour 4 | Until hour 22 | Until T1 |
+| :--- | :--- | :--- | :--- | :--- |
+| is not there, or is wrong | wait | refund | refund | refund |
+| is in no block yet | wait | wait | refund | refund |
+| has too few confirmations | wait | wait | refund | wait |
+| has the confirmations | `ready` | `ready` | `ready` | `ready` |
+| cannot be seen, because the own Ombre node does not work | wait | wait | refund | refund |
 
 **The proof that the seller has the OMB** comes from `get_reserve_proof` of `ombre-wallet-rpc`. The message in it is the
 text `Ombre Exchange v1 reserve:`, followed by the deal ID as 64 lower-case hex digits, so the proof is worth nothing in
@@ -244,7 +291,7 @@ wallet for swaps, moves only the OMB for sale into it, and never proves everythi
 
 | What happens | Who acts | Result |
 | :--- | :--- | :--- |
-| No OMB arrives, or the wrong amount | The buyer refunds after 1.5 hours | Each side has its own coins |
+| No OMB arrives, or the wrong amount | The buyer refunds after 1 hour and 40 minutes | Each side has its own coins |
 | The buyer refunds after the OMB arrived | The seller uses `a` to take the OMB back | Each side has its own coins |
 | The buyer disappears after the OMB arrived | The seller claims from T1 | The swap is complete. The buyer can collect the OMB at any later time |
 | The seller misses the last moment for a claim | The buyer refunds from T2 | Each side can take its own coins back. The OMB stays locked until the buyer acts |
@@ -268,57 +315,68 @@ fees.
 
 So it matters who publishes offers:
 
-- A **seller** who publishes an offer gives this choice, for 30 hours or more, to everybody who accepts it.
-- A **buyer** who publishes an offer risks less. If the seller never sends the OMB, the buyer refunds after 1.5 hours,
-  and has lost only the fees for approving, opening and refunding. That is 300,000 to 400,000 gas, or 600,000 to 900,000
-  on Ethereum after Glamsterdam.
+- A **seller** who publishes an offer gives this choice, for 30 hours or more, to everybody who accepts it. And somebody
+  who accepts but never pays holds up one of the seller's swaps for about 50 minutes.
+- A **buyer** who publishes an offer risks less. If the seller never sends the OMB, the buyer refunds after 1 hour and
+  40 minutes, and has lost only the fees for approving, opening and refunding. That is 300,000 to 400,000 gas, or
+  600,000 to 900,000 on Ethereum after Glamsterdam.
 
 ## 9. Rules for the program
 
 1. **Save first.** Secrets, the deal, the other side's shares, every signed transaction and every deadline are on disk
-   before the message or transaction that depends on them is sent. The database uses `synchronous=FULL`, because the
-   usual setting can lose the last entry in a power cut.
+   before the message or transaction that depends on them is sent. The database is SQLite with a rollback journal and
+   `synchronous=EXTRA`. With the usual setting, a power cut can undo the last entry.
 2. **One share, one deal.** A spend share is never used twice. It leaves the program only inside a claim or refund, and
    never in a message to the other side.
-3. **Wait until it is final.** The seller sends OMB only when two independent sources say that Ethereum has finalized
-   the escrow's opening. A claim or refund is finished only when it is final too. Until then the program watches it,
-   and sends it again if it disappears.
+3. **Wait until it is final.** A block counts as final only when two independent sources say that Ethereum has finalized
+   it. The seller sends OMB only when the escrow's opening is final. No secret is sent because of a block that can still
+   be undone. So the seller claims only when `ready` is final, or when T1 has passed for good (section 6), and the buyer
+   waits for T2 in the same way. A claim or refund is finished only when it is final too. Until then the program watches
+   it, and sends it again if it disappears.
 4. **Check the OMB payment.** The joint address must hold one output of exactly the agreed amount, with `unlock_time` 0
    and the agreed confirmations. Ombre's nodes do not relay a payment with another `unlock_time`, but a miner can still
    put one into a block, and the buyer could then not spend it for years. Newly mined coins always have another
    `unlock_time`, so they do not count either. The program computes the joint address itself (section 4).
 5. **A failed transaction publishes its secret too.** No claim or refund is sent after its last moment in section 6, and
    none while Arbitrum One makes no blocks, except through Ethereum before the safe deadline. Only a refund before any
-   OMB has arrived is always harmless.
-6. **Go through Ethereum if necessary.** If a transaction is not in a block after 10 minutes, the program sends the same
-   signed transaction to Arbitrum's Delayed Inbox on Ethereum. After 7,200 blocks there, anybody can force it in. That
-   needs some ETH on Ethereum. Until the transaction is in a block, the program sends nothing else from that account,
-   and the highest fee that it allows must still be enough a day later. Otherwise Arbitrum One drops the transaction.
-7. **Ask the chain whose turn it is.** Its clock decides, and it can be behind the real time. So the program calls
-   `turn(terms)` before `ready`, `claim` and `refund`. For deadlines it takes the later of the chain's clock and its
-   own.
-8. **Keep ETH for the fees.** Before a swap starts, each side's account must hold enough ETH for every transaction that
-   side may need, on top of the payment. That means their full gas limits at five times the current price or more,
-   because fees can jump. A buyer who cannot pay for `ready` or `refund` loses the payment at T1.
-9. **Give a claim or refund ample gas, and ask for no estimate.** It succeeds even if the payment inside it fails for
-   lack of gas, and a node's estimate is the smallest amount with which it succeeds. The estimate also shows the secret
-   to the node. So the program sets a fixed, high limit, plus the part for Ethereum that Arbitrum adds. Gas that is left
-   over costs nothing. If no `PaidOut` came, the program calls `payout`.
-10. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, and have the right
+   OMB has arrived is always harmless. Once a secret is out, holding back protects nothing any more. Then the program
+   tries every way until T1 or T2.
+6. **`ready` or refund, never both.** Before T1, the buyer signs only one of the two and stays with it. If Arbitrum One
+   stops, a `ready` that is out can get into a block hours later. If the buyer had tried a refund in the meantime, `a`
+   would be public, and the seller could take the payment and the OMB.
+7. **Go through Ethereum if necessary.** If a transaction is in no block after 10 minutes, the program sends the same
+   signed transaction to Arbitrum's Delayed Inbox on Ethereum. It does not wait that long if Arbitrum One makes no
+   blocks, or shortly before the safe deadline. After 7,200 blocks there, anybody can force the transaction in. That
+   needs some ETH on Ethereum. The highest fee that the transaction allows must still be enough a day later. Otherwise
+   Arbitrum One drops it.
+8. **One transaction at a time.** The program signs every transaction with the account's next number on the chain. So of
+   all its transactions that are in no block yet, only one can ever run. Every unfinished swap has an account of its
+   own, so that no swap can hold up another one.
+9. **Ask the chain whose turn it is.** Its clock decides, and it can be behind the real time. So the program calls
+   `turn(terms)` before `ready`, `claim` and `refund`, computes the answer itself as well, and does nothing if the two
+   differ.
+10. **Keep ETH for the fees.** Before a swap starts, each side's account must hold enough ETH for every transaction that
+    side may need, on top of the payment. That means their full gas limits at five times the current price or more,
+    because fees can jump. A buyer who cannot pay for `ready` or `refund` loses the payment at T1.
+11. **Give a claim or refund ample gas, and ask for no estimate.** It succeeds even if the payment inside it fails for
+    lack of gas, and a node's estimate is the smallest amount with which it succeeds. The estimate also shows the secret
+    to the node. So the program sets a fixed, high limit, plus the part for Ethereum that Arbitrum adds. Gas that is
+    left over costs nothing. If no `PaidOut` came, the program calls `payout`.
+12. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, and have the right
     block 0. A private chain can imitate all of that, so each release also names a recent block that the node must have.
-11. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
+13. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
     the talks before any key is made.
-12. **One message at a time.** Every message names the deal and its step. The program accepts only the message that it
-    is waiting for, only once, and only from the side with which the deal began. No message changes anything that was
-    agreed before. In May 2026, users of a Monero exchange lost about 7,000 XMR
-    ([report](https://www.halborn.com/blog/post/explained-the-retoswap-hack-may-2026)), because its program let an
-    unexpected message replace the address of a key holder.
-13. **Limit the offers.** Whoever publishes offers sets the largest amount of one swap and the largest number of swaps
-    at the same time. The seller's program makes one OMB payment after the other, because two at once could use the same
-    coins.
-14. **Keep secrets off the command line.** `ombred` and `ombre-wallet-rpc` take their login from the variable
+14. **Only the expected message.** Every message names the deal, its number and the message before it. The program
+    accepts only the one that it is waiting for, only once, and only from the side with which the talk began. Anything
+    else ends the talk, and after the fourth message none is accepted at all. In May 2026, users of a Monero exchange
+    lost about 7,000 XMR ([report](https://www.halborn.com/blog/post/explained-the-retoswap-hack-may-2026)), because its
+    program let an unexpected message replace the address of a key holder.
+15. **Limit the offers.** Whoever publishes offers sets the largest amount of one swap and the largest number of swaps
+    at the same time. The seller's program does not promise the same OMB twice. It makes one OMB payment after the
+    other, because two at once could use the same coins.
+16. **Keep secrets off the command line.** `ombred` and `ombre-wallet-rpc` take their login from the variable
     `RPC_LOGIN`. They tie a login to one TCP connection.
-15. **One profile for each chain.** The chain ID, the factory, the tokens and their habits, all times of section 6, the
+17. **One profile for each chain.** The chain ID, the factory, the tokens and their habits, all times of section 6, the
     rule for finality, the gas limits and the reserve for fees are in one place for each EVM chain, and nowhere else in
     the program.
 

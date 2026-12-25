@@ -8,12 +8,14 @@
 # Checks the joint keys and addresses of tests/vectors.txt with Ombre's own wallet, ombre-wallet-rpc. If an address
 # did not belong to its keys, the OMB of a swap would be lost, so this is not left to our own code alone.
 #
-# The wallet takes the address that it is given, even when it does not belong to the keys, so its answer proves
-# nothing. A signature does: the wallet signs with the joint keys and then verifies against the address. For wallets
-# on mainnet, testnet and stagenet, offline:
+# It needs Ombre's commit 3.18 (9ce153fe7) or a newer one, because older wallets take keys that do not belong to the
+# address. For wallets on mainnet, testnet and stagenet, offline:
 #   - signatures made with the joint spend key and the joint view key are valid for the address of the vector;
 #   - a watch-only wallet, made from the address and the view key as both sides do in a swap, signs with the view key;
-#   - with the address of other keys, the signatures are not valid; an address of another network is refused;
+#   - generate_from_keys refuses a wrong view key, a wrong spend key, the address of other keys, a subaddress and an
+#     address of another network. It gives the right reason, writes no file, and leaves the open wallet open;
+#   - a watch-only wallet cannot notice a wrong spend key in the address. So the program must check that itself
+#     (docs/protocol.md, section 4). This makes such an address with tests/reference.py;
 #   - a request without the login is refused. The wallet gets the login from the environment, not its command line.
 #
 # The wallet files, logs and home folder are in a temporary folder that is deleted at the end. The wallets listen on
@@ -28,12 +30,15 @@ if sys.version_info < (3, 15):
     sys.exit(f"wallet_check.py needs Python 3.15 or newer; this is Python {sys.version.split()[0]}.")
 import hashlib, http.client, json, os, re, secrets, signal, socket, subprocess, tempfile, time
 from pathlib import Path
+import reference
 
 VECTORS = Path(__file__).resolve().parent / "vectors.txt"
 BIN = Path(sys.argv[1] if len(sys.argv) > 1 else "~/ombre/build/release/bin").expanduser()
 NETWORKS = {"mainnet": (), "testnet": ("--testnet",), "stagenet": ("--stagenet",)}
 START_LIMIT = REQUEST_LIMIT = 60   # seconds
 USER = "check"
+WRONG_VIEW, WRONG_SPEND = (f"{key} secret key does not match main address" for key in ("view", "spend"))
+WRONG_NETWORK = "Failed to parse public address"
 
 checks = 0
 
@@ -102,7 +107,7 @@ class Wallet:
         self.output.close()
 
     def call(self, method: str, **params) -> dict:
-        """The result, or {"error": message}."""
+        """The result, or {"error": message, "code": number}."""
         body = json.dumps({"jsonrpc": "2.0", "id": "0", "method": method, "params": params}).encode()
         # Ombre's programs tie a login to one TCP connection, so the answer to the challenge must go over the
         # connection that the challenge came from. urllib opens a new one for every request, and always fails.
@@ -114,11 +119,25 @@ class Wallet:
         if status != 200:
             raise RuntimeError(f"{method}: HTTP status {status}")
         reply = json.loads(data)
-        return reply["result"] if "result" in reply else {"error": reply["error"]["message"]}
+        return reply["result"] if "result" in reply else {"error": reply["error"]["message"],
+                                                          "code": reply["error"]["code"]}
 
     def open(self, name: str, address: str, view_key: str, spend_key: str = "") -> dict:
         return self.call("generate_from_keys", filename=name, address=address, viewkey=view_key, spendkey=spend_key,
                          password="")
+
+    def refuses(self, what: str, reason: str, address: str, view_key: str, spend_key: str = "") -> None:
+        """Checks that these keys are refused for this reason, and that nothing else happens."""
+        def state() -> tuple[list[str], str]:
+            files = sorted(path.name for path in (self.folder / "wallets").iterdir())
+            return files, self.call("get_address")["address"]
+        before = state()
+        result = self.open("refused", address, view_key, spend_key)
+        if "error" not in result:
+            raise RuntimeError(f"{self.network}: ombre-wallet-rpc accepts {what}. This needs Ombre's commit 3.18 "
+                               "(9ce153fe7) or a newer one")
+        check(result == {"error": reason, "code": -1}, f"{self.network}, {what}: {result}")
+        check(state() == before, f"{self.network}, {what}: the wallet has changed: {before} -> {state()}")
 
     def signs_for(self, address: str, kind: str) -> bool:
         """Whether the open wallet's signature with one of its keys is valid for the address."""
@@ -164,12 +183,21 @@ def main() -> None:
                 check("Watch-only" in result.get("info", ""), f"{network}, watch-only: {result}")
                 check(wallet.signs_for(address, "view"), f"{network}, watch-only: the view key does not fit")
 
-                other = joint[0][column]
-                if "error" not in wallet.open("mismatch", other, view_key, spend_key):
-                    for kind in ("spend", "view"):
-                        check(not wallet.signs_for(other, kind), f"{network}: a {kind} key fits the wrong address")
-                result = wallet.open("refused", joint[0][8 if column == 7 else 7], view_key, spend_key)
-                check("error" in result, f"{network}: the wallet accepted another network's address: {result}")
+                other_spend, other_view, other = joint[0][5], joint[0][6], joint[0][column]
+                subaddress = wallet.call("create_address", account_index=0)["address"]
+                foreign = vector[8 if column == 7 else 7]
+                wallet.refuses("the address of other keys", WRONG_VIEW, other, view_key, spend_key)
+                wallet.refuses("a wrong view key", WRONG_VIEW, address, other_view, spend_key)
+                wallet.refuses("a wrong spend key", WRONG_SPEND, address, view_key, other_spend)
+                wallet.refuses("a wrong view key to watch", WRONG_VIEW, address, other_view)
+                wallet.refuses("a subaddress", WRONG_VIEW, subaddress, view_key, spend_key)
+                wallet.refuses("an address of another network", WRONG_NETWORK, foreign, view_key, spend_key)
+
+                def public(key: str) -> bytes:
+                    return reference.public_key(int.from_bytes(bytes.fromhex(key), "little"))
+                mixed = reference.address(network, public(other_spend), public(view_key))
+                result = wallet.open("mixed", mixed, view_key)
+                check(result.get("address") == mixed, f"{network}, a wrong spend key in the address: {result}")
                 status, _, _ = wallet.post(b"{}", {})
                 check(status == 401, f"{network}: a request without the login got status {status}")
                 print(f"{network}: the wallet's signatures fit {len(vectors)} joint addresses", flush=True)

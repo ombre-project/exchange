@@ -1,0 +1,19 @@
+[package]
+name = "swap-engine"
+description = "Decides and records every step of an Ombre Exchange swap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.4"
+# "bundled" compiles the SQLite that comes with the package, so every computer uses the same, tested version.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+sha3 = { version = "0.11", default-features = false }
+swap-keys = { path = "../swap-keys" }
+
+[lints]
+workspace = true

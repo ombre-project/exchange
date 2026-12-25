@@ -150,7 +150,7 @@ impl Deal {
 }
 
 /// An address as one word, padded on the left like Solidity's `abi.encode` does.
-fn address(address: &EvmAddress) -> Word {
+pub(crate) fn address(address: &EvmAddress) -> Word {
     let mut word = [0; 32];
     word[12..].copy_from_slice(address);
     word

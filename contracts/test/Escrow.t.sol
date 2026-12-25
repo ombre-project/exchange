@@ -4,7 +4,7 @@ pragma solidity 0.8.39;
 import {Ed25519} from "../src/Ed25519.sol";
 import {Escrow} from "../src/Escrow.sol";
 import {EscrowFactory} from "../src/EscrowFactory.sol";
-import {Terms} from "../src/Terms.sol";
+import {EscrowAddress, Terms} from "../src/Terms.sol";
 import {Swaps} from "./Swaps.sol";
 import {Textbook} from "./Textbook.sol";
 import {
@@ -252,6 +252,57 @@ contract OpeningTest is Swaps {
         vm.assertEq(balance(terms.asset, address(escrow)), amount, "in the escrow");
         escrow.refund(terms, A);
         vm.assertEq(balance(terms.asset, buyer), amount, "back to the buyer");
+    }
+}
+
+/// The program computes the address of an escrow, and whose turn it is, without asking the contract. So both must
+/// always agree. tests/vectors.txt has examples that Python computed.
+contract AgreementTest is Swaps, Vectors {
+    function compute(address anyFactory, address implementation, Terms calldata terms) external pure returns (address) {
+        return EscrowAddress.compute(anyFactory, implementation, terms);
+    }
+
+    function toAddress(string memory text) private pure returns (address) {
+        return address(bytes20(vm.parseBytes(text)));
+    }
+
+    function test_addresses_are_the_expected_ones() external view {
+        string[][] memory lines = vectors("escrow", 5);
+        for (uint256 i = 0; i < lines.length; ++i) {
+            string[] memory line = lines[i];
+            Terms memory terms = abi.decode(vm.parseBytes(line[5]), (Terms));
+            vm.assertEq(terms.buyerKey, Ed25519.commitment(uint256(vm.parseBytes32(line[2]))), "buyerKey");
+            vm.assertEq(terms.sellerKey, Ed25519.commitment(uint256(vm.parseBytes32(line[3]))), "sellerKey");
+            address implementation = toAddress(line[6]);
+            vm.assertEq(implementation, vm.computeCreateAddress(toAddress(line[4]), 1), "IMPLEMENTATION");
+            vm.assertEq(this.compute(toAddress(line[4]), implementation, terms), toAddress(line[7]), line[1]);
+        }
+        vm.assertEq(factory.IMPLEMENTATION(), vm.computeCreateAddress(address(factory), 1), "of a real factory");
+    }
+
+    function test_turns_are_the_expected_ones() external {
+        string[][] memory lines = vectors("turn", 84);
+        for (uint256 i = 0; i < lines.length; ++i) {
+            string[] memory line = lines[i];
+            bytes32 state = keccak256(bytes(line[1]));
+            vm.warp(START);
+            Terms memory terms = newTerms(ETH, 1000);
+            (terms.t1, terms.t2) = (uint32(vm.parseUint(line[3])), uint32(vm.parseUint(line[4])));
+            Escrow escrow;
+            if (state == keccak256("open") || state == keccak256("refunded")) {
+                escrow = open(terms);
+                if (state == keccak256("refunded")) escrow.refund(terms, A);
+            } else {
+                escrow = openAndReady(terms);
+                if (state == keccak256("claimed")) escrow.claim(terms, B);
+            }
+            vm.warp(START + vm.parseUint(line[2]));
+            bytes32 side = keccak256(bytes(line[5]));
+            Escrow.Side expected = Escrow.Side.Nobody;
+            if (side == keccak256("buyer")) expected = Escrow.Side.Buyer;
+            if (side == keccak256("seller")) expected = Escrow.Side.Seller;
+            vm.assertEq(uint256(escrow.turn(terms)), uint256(expected), vm.toString(i));
+        }
     }
 }
 

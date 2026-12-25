@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/swap-keys"]
+members = ["crates/swap-keys", "crates/swap-engine"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(curve25519_dalek_backend, 
 # The tests do more than a million curve operations and hashes, so test builds are optimized. They keep all the checks.
 [profile.dev]
 opt-level = 3
+
+# SQLite is one very large file. This way, compiling it for the tests takes a third of the time.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 1
 
 [profile.release]
 overflow-checks = true

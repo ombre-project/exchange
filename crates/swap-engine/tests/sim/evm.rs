@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! A simulated Arbitrum One: accounts, one token, escrows like those of contracts/src/Escrow.sol, and the ways in which
+//! the real chain can disturb a swap. It can stop, ignore an account, undo blocks that are not final, and run its clock
+//! ahead. Transactions can be forced in through Ethereum.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use swap_engine::*;
+use swap_keys::*;
+
+/// The only token besides ETH.
+pub const TOKEN: EvmAddress = [0x70; 20];
+pub const FACTORY: EvmAddress = [0xfa; 20];
+/// How long it takes until Ethereum lets everybody force a transaction in: 7,200 blocks.
+pub const FORCE_AFTER: u64 = 24 * 3600 + 1800;
+/// After this time, a sequencer that works takes over what waits in the inbox on Ethereum.
+const INBOX_DELAY: u64 = 900;
+/// Ethereum's newest final block is this old.
+const ETHEREUM_LAG: u64 = 780;
+const GAS_USED: u128 = 250_000;
+
+#[derive(Clone, Debug, Default)]
+pub struct Account {
+    pub eth: u128,
+    pub token: u128,
+    pub allowance: u128,
+    pub nonce: u64,
+    pub fees: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct Escrow {
+    pub terms: EscrowTerms,
+    pub state: EscrowState,
+    pub opened_at: u64,
+    pub balance: u128,
+    pub secret: Option<Word>,
+    pub paid_out: bool,
+}
+
+impl Escrow {
+    /// `_turn()` of the contract, written like there.
+    fn turn(&self, time: u64) -> Option<Role> {
+        if self.state != EscrowState::Open && self.state != EscrowState::Ready {
+            return None;
+        }
+        let age = time - self.opened_at;
+        if age >= self.terms.t2.into() {
+            return Some(Role::Buyer);
+        }
+        if age >= self.terms.t1.into() || self.state == EscrowState::Ready {
+            return Some(Role::Seller);
+        }
+        Some(Role::Buyer)
+    }
+}
+
+/// A signed transaction. Its raw bytes are its number in the list of all transactions.
+#[derive(Clone, Debug)]
+pub struct Tx {
+    pub account: EvmAddress,
+    pub nonce: u64,
+    pub call: Call,
+    pub terms: EscrowTerms,
+    pub open_between: (u64, u64),
+    pub secret: Option<Word>,
+    pub gas_limit: u64,
+    pub max_fee: u128,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub accounts: HashMap<EvmAddress, Account>,
+    pub escrows: HashMap<EvmAddress, Escrow>,
+}
+
+impl State {
+    /// Runs a transaction. Gives false if it does not get into a block at all.
+    fn run(&mut self, tx: &Tx, time: u64, gas_price: u128, paused: bool) -> bool {
+        let eth = tx.terms.asset == [0; 20];
+        let value = if tx.call == Call::Open && eth {
+            tx.terms.amount
+        } else {
+            0
+        };
+        let account = self.accounts.entry(tx.account).or_default();
+        let payable = u128::from(tx.gas_limit) * tx.max_fee + value <= account.eth;
+        if account.nonce != tx.nonce || tx.max_fee < gas_price || !payable {
+            return false;
+        }
+        account.nonce += 1;
+        account.eth -= GAS_USED * gas_price;
+        account.fees += GAS_USED * gas_price;
+
+        let address = tx.terms.escrow(&FACTORY);
+        let escrow = self.escrows.get_mut(&address);
+        match (tx.call, escrow) {
+            (Call::Approve(amount), _) => account.allowance = amount,
+            (Call::Open, None) => {
+                let in_time = tx.open_between.0 <= time && time <= tx.open_between.1;
+                let amount = tx.terms.amount;
+                let source = if eth { &mut account.eth } else { &mut account.token };
+                let allowed = eth || (account.allowance >= amount && !paused);
+                if tx.account == tx.terms.buyer && in_time && allowed && *source >= amount {
+                    *source -= amount;
+                    if !eth {
+                        account.allowance -= amount;
+                    }
+                    let escrow = Escrow {
+                        terms: tx.terms.clone(),
+                        state: EscrowState::Open,
+                        opened_at: time,
+                        balance: amount,
+                        secret: None,
+                        paid_out: false,
+                    };
+                    self.escrows.insert(address, escrow);
+                }
+            }
+            (Call::Ready, Some(escrow)) => {
+                let before_t1 = time - escrow.opened_at < escrow.terms.t1.into();
+                if tx.account == tx.terms.buyer && escrow.state == EscrowState::Open && before_t1 {
+                    escrow.state = EscrowState::Ready;
+                }
+            }
+            (Call::Claim | Call::Refund, Some(escrow)) => {
+                let (side, key, state) = match tx.call {
+                    Call::Claim => (Role::Seller, escrow.terms.seller_key, EscrowState::Claimed),
+                    _ => (Role::Buyer, escrow.terms.buyer_key, EscrowState::Refunded),
+                };
+                let share = tx.secret.and_then(|word| SpendShare::from_evm_word(&word).ok());
+                let right = share.is_some_and(|share| share.public().commitment() == key);
+                if escrow.turn(time) == Some(side) && right {
+                    escrow.state = state;
+                    escrow.secret = tx.secret;
+                    self.pay(address, paused);
+                }
+            }
+            (Call::Payout, Some(escrow)) => {
+                if matches!(escrow.state, EscrowState::Claimed | EscrowState::Refunded) {
+                    self.pay(address, paused);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn pay(&mut self, address: EvmAddress, paused: bool) {
+        let escrow = self.escrows.get_mut(&address).unwrap();
+        let winner = if escrow.state == EscrowState::Claimed {
+            escrow.terms.seller
+        } else {
+            escrow.terms.buyer
+        };
+        let eth = escrow.terms.asset == [0; 20];
+        if escrow.balance == 0 || (paused && !eth) {
+            return;
+        }
+        let account = self.accounts.entry(winner).or_default();
+        *(if eth { &mut account.eth } else { &mut account.token }) += escrow.balance;
+        escrow.balance = 0;
+        escrow.paid_out = true;
+    }
+
+    fn snapshot(&self, time: u64, place: &Place<'_>) -> Snapshot {
+        let found = place
+            .escrow
+            .and_then(|(address, _)| Some((address, self.escrows.get(&address)?)));
+        match found {
+            Some((address, escrow)) => Snapshot {
+                time,
+                state: escrow.state,
+                opened_at: escrow.opened_at,
+                turn: escrow.turn(time),
+                balance: escrow.balance,
+                opening: Some((address, escrow.terms.clone())),
+                secret: escrow.secret,
+                paid_out: escrow.paid_out,
+            },
+            None => Snapshot {
+                time,
+                state: EscrowState::None,
+                opened_at: 0,
+                turn: None,
+                balance: 0,
+                opening: None,
+                secret: None,
+                paid_out: false,
+            },
+        }
+    }
+}
+
+/// A transaction in a block that is not final.
+#[derive(Clone, Copy)]
+struct Included {
+    real_time: u64,
+    block_time: u64,
+    number: usize,
+    gas_price: u128,
+    paused: bool,
+}
+
+pub struct EvmChain {
+    /// The state after the newest block, and after the newest final one.
+    pub latest: State,
+    pub fixed: State,
+    pub latest_time: u64,
+    pub fixed_time: u64,
+    /// The transactions in blocks that are not final.
+    log: VecDeque<Included>,
+    /// The blocks that are not final: the real time and the time of the block.
+    blocks: VecDeque<(u64, u64)>,
+    pub txs: Vec<Tx>,
+    /// What waits on Ethereum: when it was sent, and the number.
+    inbox: Vec<(u64, usize)>,
+    /// What was sent to a sequencer that has stopped. It runs these as soon as it works again.
+    queue: Vec<usize>,
+    last_block: u64,
+    now: u64,
+
+    /// The sequencer makes no blocks.
+    pub stopped: bool,
+    /// The sequencer ignores these accounts.
+    pub ignored: HashSet<EvmAddress>,
+    /// How long it takes until a block is final.
+    pub finality: u64,
+    /// The sequencer shows blocks, but does not write them to Ethereum. So they never become final.
+    pub withholds: bool,
+    /// The chain's clock runs ahead of the real time by this much, or behind it.
+    pub ahead: i64,
+    /// The token cannot be moved.
+    pub paused: bool,
+    pub gas_price: u128,
+    /// The node of this side does not answer.
+    pub silent: HashSet<EvmAddress>,
+    /// These accounts have no ETH on Ethereum.
+    pub without_ethereum: HashSet<EvmAddress>,
+}
+
+impl EvmChain {
+    pub fn new(now: u64) -> Self {
+        Self {
+            latest: State::default(),
+            fixed: State::default(),
+            latest_time: now,
+            fixed_time: now - 900,
+            log: VecDeque::new(),
+            blocks: VecDeque::new(),
+            txs: Vec::new(),
+            inbox: Vec::new(),
+            queue: Vec::new(),
+            last_block: now,
+            now,
+            stopped: false,
+            ignored: HashSet::new(),
+            finality: 900,
+            withholds: false,
+            ahead: 0,
+            paused: false,
+            gas_price: 20_000_000,
+            silent: HashSet::new(),
+            without_ethereum: HashSet::new(),
+        }
+    }
+
+    pub fn fund(&mut self, account: EvmAddress, eth: u128, token: u128) {
+        for state in [&mut self.latest, &mut self.fixed] {
+            state.accounts.insert(
+                account,
+                Account {
+                    eth,
+                    token,
+                    ..Account::default()
+                },
+            );
+        }
+    }
+
+    /// Puts a transaction into a block now.
+    fn include(&mut self, number: usize, block_time: u64) -> bool {
+        let tx = self.txs[number].clone();
+        let (gas_price, paused) = (self.gas_price, self.paused);
+        let included = self.latest.run(&tx, block_time, gas_price, paused);
+        if included {
+            self.log.push_back(Included {
+                real_time: self.now,
+                block_time,
+                number,
+                gas_price,
+                paused,
+            });
+        }
+        included
+    }
+
+    pub fn advance(&mut self, now: u64) {
+        self.now = now;
+        if !self.stopped {
+            self.tick();
+            for number in std::mem::take(&mut self.queue) {
+                self.include(number, self.latest_time);
+            }
+        }
+        // The inbox on Ethereum, in its order. A sequencer that works takes over what is there, and after a day
+        // everybody can force it in.
+        let mut rest = Vec::new();
+        for (sent, number) in std::mem::take(&mut self.inbox) {
+            let willing = !self.stopped && !self.ignored.contains(&self.txs[number].account);
+            if (willing && now >= sent + INBOX_DELAY) || now >= sent + FORCE_AFTER {
+                self.latest_time = self.latest_time.max(sent);
+                self.include(number, self.latest_time);
+                if self.blocks.back() != Some(&(now, self.latest_time)) {
+                    self.blocks.push_back((now, self.latest_time));
+                    self.last_block = now;
+                }
+            } else {
+                rest.push((sent, number));
+            }
+        }
+        self.inbox = rest;
+        if self.withholds {
+            return;
+        }
+        while self
+            .log
+            .front()
+            .is_some_and(|tx| tx.real_time + self.finality <= now)
+        {
+            let tx = self.log.pop_front().unwrap();
+            self.fixed
+                .run(&self.txs[tx.number], tx.block_time, tx.gas_price, tx.paused);
+        }
+        while self
+            .blocks
+            .front()
+            .is_some_and(|(real, _)| real + self.finality <= now)
+        {
+            self.fixed_time = self.blocks.pop_front().unwrap().1;
+        }
+        if self.log.is_empty() {
+            self.fixed = self.latest.clone();
+        }
+    }
+
+    /// The sequencer makes a block now.
+    fn tick(&mut self) {
+        self.latest_time = self
+            .latest_time
+            .max(self.now.checked_add_signed(self.ahead).unwrap());
+        self.last_block = self.now;
+        self.blocks.push_back((self.now, self.latest_time));
+    }
+
+    /// Undoes everything that is not final. The time of the next block may be before the last one.
+    pub fn undo(&mut self) -> Vec<usize> {
+        self.latest = self.fixed.clone();
+        self.latest_time = self.fixed_time;
+        self.blocks.clear();
+        self.log.drain(..).map(|tx| tx.number).collect()
+    }
+
+    /// Signs a transaction with the next nonce and runs it at once, whatever the engine would think of it.
+    pub fn force(
+        &mut self,
+        account: EvmAddress,
+        call: Call,
+        terms: &EscrowTerms,
+        secret: Option<Word>,
+    ) -> usize {
+        let tx = Tx {
+            account,
+            nonce: self.latest.accounts[&account].nonce,
+            call,
+            terms: terms.clone(),
+            open_between: (0, u64::MAX),
+            secret,
+            gas_limit: 2_000_000,
+            max_fee: self.gas_price,
+        };
+        self.txs.push(tx);
+        self.send(self.txs.len() - 1);
+        self.txs.len() - 1
+    }
+
+    pub fn send(&mut self, number: usize) {
+        if self.ignored.contains(&self.txs[number].account) {
+            return;
+        }
+        if !self.stopped {
+            self.tick();
+            self.include(number, self.latest_time);
+        } else if !self.queue.contains(&number) {
+            self.queue.push(number);
+        }
+    }
+
+    pub fn send_through_ethereum(&mut self, number: usize) {
+        if !self.inbox.iter().any(|(_, known)| *known == number) {
+            self.inbox.push((self.now, number));
+        }
+    }
+
+    pub fn view(&self, place: &Place<'_>) -> EvmView {
+        let account = self
+            .latest
+            .accounts
+            .get(&place.account)
+            .cloned()
+            .unwrap_or_default();
+        EvmView {
+            chain_id: ARBITRUM_ONE,
+            latest: self.latest.snapshot(self.latest_time, place),
+            fixed: self.fixed.snapshot(self.fixed_time, place),
+            alive: self.now - self.last_block <= 600,
+            ethereum: (!self.without_ethereum.contains(&place.account)).then_some(self.now - ETHEREUM_LAG),
+            gas_price: self.gas_price,
+            data_gas: 100_000,
+            nonce: account.nonce,
+            eth: account.eth,
+            asset: if place.asset == [0; 20] {
+                account.eth
+            } else {
+                account.token
+            },
+            allowance: account.allowance,
+        }
+    }
+}

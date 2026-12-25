@@ -10,10 +10,10 @@
 # and after it one result line. The output of a test is shown only if the test fails. The last line gives the totals.
 # Exit code: 0 when everything passed, 1 when anything did not, 130 after Ctrl+C.
 #
-# The tests need no network. Before the first run, `cargo fetch --locked` gets the Rust packages, and Foundry and
-# solc 0.8.39 must be installed (README.md). No test needs much memory. Compiling the Rust code does, for a few seconds:
-# about 1.5 GB on a computer with 16 cores. A test that runs longer than LIMIT is stopped, and no test leaves a process
-# behind.
+# The tests need no network. Before the first run, `cargo fetch --locked` gets the Rust packages, and a C compiler,
+# Foundry and solc 0.8.39 must be installed (README.md). No test needs much memory. Compiling the Rust code does, for a
+# few seconds: up to 3 GB on a computer with 16 cores. A test that runs longer than LIMIT is stopped, and no test leaves
+# a process behind.
 #
 # Run from the repository folder:
 #   python3.15 tests/run-tests.py [--ombre-bin FOLDER]    FOLDER holds ombre-wallet-rpc (~/ombre/build/release/bin)

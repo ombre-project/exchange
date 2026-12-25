@@ -39,7 +39,7 @@ fn role(name: &str) -> Role {
     }
 }
 
-fn deals() -> HashMap<&'static str, DealId> {
+fn deals() -> HashMap<&'static str, (Deal, DealId)> {
     let deals = lines("deal", 5).into_iter().map(|field| {
         let deal = Deal {
             network: match field[1] {
@@ -64,7 +64,7 @@ fn deals() -> HashMap<&'static str, DealId> {
         };
         let id = deal.id().unwrap();
         assert_eq!(to_hex(&id.to_word()), field[14], "deal {}", field[0]);
-        (field[0], id)
+        (field[0], (deal, id))
     });
     deals.collect()
 }
@@ -120,7 +120,7 @@ fn proofs_are_judged_like_in_python() {
     let deals = deals();
     let result = |field: &[&str]| {
         let key = PublicShare::from_bytes(&word(field[2])).unwrap();
-        KeyProof::from_bytes(bytes(field[3])).verify(&key, role(field[1]), deals[field[0]])
+        KeyProof::from_bytes(bytes(field[3])).verify(&key, role(field[1]), deals[field[0]].1)
     };
     for field in lines("proof", 10) {
         assert_eq!(result(&field), Ok(()), "{field:?}");
@@ -143,6 +143,63 @@ fn joint_accounts_have_the_expected_keys_and_addresses() {
         assert_eq!(joint.address(Network::Regtest), field[6]);
         assert_eq!(joint.address(Network::Testnet), field[7]);
         assert_eq!(joint.address(Network::Stagenet), field[8]);
+    }
+}
+
+#[test]
+fn escrows_have_the_expected_terms_and_addresses() {
+    let deals = deals();
+    for field in lines("escrow", 5) {
+        let (deal, id) = &deals[field[0]];
+        let (buyer, seller) = (share(field[1]).public(), share(field[2]).public());
+        let terms = EscrowTerms::new(deal, &buyer, &seller).unwrap();
+        // The nine words of the file, one after the other
+        let words: Vec<Word> = (0..9).map(|i| word(&field[4][64 * i..64 * (i + 1)])).collect();
+        assert_eq!(field[4].len(), 64 * 9);
+        let account = |i: usize| -> EvmAddress { words[i][12..].try_into().unwrap() };
+        let number = |i: usize| u128::from_be_bytes(words[i][16..].try_into().unwrap());
+        let expected = EscrowTerms {
+            buyer: account(0),
+            seller: account(1),
+            asset: account(2),
+            amount: number(3),
+            buyer_key: words[4],
+            seller_key: words[5],
+            t1: number(6).try_into().unwrap(),
+            t2: number(7).try_into().unwrap(),
+            deal_id: words[8],
+        };
+        assert_eq!(terms, expected, "terms of {}", field[0]);
+        assert_eq!(terms.deal_id, id.to_word());
+        assert_eq!(bytes(field[3]), deal.factory);
+        assert_eq!(
+            terms.escrow(&deal.factory),
+            bytes(field[6]),
+            "escrow of {}",
+            field[0]
+        );
+
+        // Every term changes the address, and so does the factory.
+        let changes: [fn(&mut EscrowTerms); 9] = [
+            |t| t.buyer[19] ^= 1,
+            |t| t.seller[0] ^= 1,
+            |t| t.asset[7] ^= 1,
+            |t| t.amount ^= 1,
+            |t| t.buyer_key[31] ^= 1,
+            |t| t.seller_key[0] ^= 1,
+            |t| t.t1 ^= 1,
+            |t| t.t2 ^= 1,
+            |t| t.deal_id[5] ^= 1,
+        ];
+        let mut addresses = vec![terms.escrow(&deal.factory), terms.escrow(&[7; 20])];
+        for change in changes {
+            let mut other = terms.clone();
+            change(&mut other);
+            addresses.push(other.escrow(&deal.factory));
+        }
+        addresses.sort();
+        addresses.dedup();
+        assert_eq!(addresses.len(), 11);
     }
 }
 

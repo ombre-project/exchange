@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Brings swaps to their end, one small step after the other.
+
+use crate::chain::{Call, Chains, EscrowState, EvmView, NoAnswer, Order, Place, Sending, Snapshot, Watch};
+use crate::decide::{self, Arrival, Deadlines, Next, OmbView, View, Waiting, turn};
+use crate::journal::{Journal, JournalError, Line};
+use crate::profile::{ChainProfile, ETH, Limits};
+use crate::record::{Agreed, Entry, Outcome, Record, Start, SwapId, WrongEntry};
+use core::fmt;
+use std::collections::BTreeMap;
+use swap_keys::Network;
+
+/// The longest time between two tries of a transaction that has no effect.
+const LONGEST_PAUSE: u64 = 2 * 3600;
+
+/// The engine cannot go on with a swap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineError {
+    /// The journal could not be read or written. Nothing works any more until the program has been started again.
+    Journal(JournalError),
+    /// There is no such swap.
+    UnknownSwap,
+    /// Things do not fit together: a node tells something wrong, or a program has a mistake. Nothing was done.
+    Contradiction(&'static str),
+    /// It is too late to cancel this swap, because this side may have paid.
+    TooLate,
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Journal(error) => error.fmt(f),
+            Self::UnknownSwap => f.write_str("there is no such swap"),
+            Self::Contradiction(what) => write!(f, "this does not fit together: {what}"),
+            Self::TooLate => f.write_str("it is too late to cancel this swap"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<JournalError> for EngineError {
+    fn from(error: JournalError) -> Self {
+        Self::Journal(error)
+    }
+}
+
+impl From<WrongEntry> for EngineError {
+    fn from(error: WrongEntry) -> Self {
+        Self::Contradiction(error.0)
+    }
+}
+
+/// What one step brought.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Something was saved. The next step can follow at once.
+    Moved,
+    /// Nothing more can be done until something changes.
+    Waiting(Waiting),
+    /// A node or wallet did not do what it was asked for. The next step repeats it.
+    NoAnswer(NoAnswer),
+    /// The swap is over.
+    Finished(Outcome),
+}
+
+/// All swaps of one user on one EVM chain.
+pub struct Engine {
+    journal: Journal,
+    pub(crate) profile: ChainProfile,
+    pub(crate) limits: Limits,
+    swaps: BTreeMap<SwapId, Record>,
+    /// The journal has failed, so it is not certain what is on the disk.
+    broken: Option<JournalError>,
+}
+
+impl Engine {
+    /// Reads all swaps from the journal. Talks that were not finished end here, because nothing was paid yet.
+    pub fn open(
+        journal: Journal,
+        profile: ChainProfile,
+        limits: Limits,
+        clock: u64,
+    ) -> Result<Self, EngineError> {
+        let mut swaps = BTreeMap::new();
+        for Line {
+            swap,
+            time,
+            kind,
+            content,
+        } in journal.lines()?
+        {
+            let entry = Entry::decode(&kind, &content)
+                .map_err(|_| EngineError::Contradiction("the journal has a line that cannot be read"))?;
+            match (entry, swaps.get_mut(&swap)) {
+                (Entry::Start(start), None) => drop(swaps.insert(swap, Record::new(*start)?)),
+                (entry, Some(record)) => record.apply(time, entry)?,
+                (_, None) => {
+                    return Err(EngineError::Contradiction(
+                        "the journal has a swap without a beginning",
+                    ));
+                }
+            }
+        }
+        if swaps
+            .values()
+            .any(|record| record.start.deal.chain_id != profile.chain_id)
+        {
+            return Err(EngineError::Contradiction("the journal belongs to another chain"));
+        }
+        let mut engine = Self {
+            journal,
+            profile,
+            limits,
+            swaps,
+            broken: None,
+        };
+        for id in engine.unfinished() {
+            if engine
+                .swaps
+                .get(&id)
+                .is_some_and(|record| record.agreed.is_none())
+            {
+                engine.save(id, clock, Entry::Finished(Outcome::NothingPaid))?;
+            }
+        }
+        Ok(engine)
+    }
+
+    /// Gives the journal back, for example to open it again.
+    pub fn into_journal(self) -> Journal {
+        self.journal
+    }
+
+    /// The swaps that are still going on.
+    pub fn unfinished(&self) -> Vec<SwapId> {
+        self.swaps
+            .iter()
+            .filter(|(_, record)| record.outcome.is_none())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Everything that is known about one swap.
+    pub fn swap(&self, id: SwapId) -> Option<&Record> {
+        self.swaps.get(&id)
+    }
+
+    /// The moments that matter in a swap, once its escrow is open.
+    pub fn deadlines(&self, id: SwapId) -> Option<Deadlines> {
+        let record = self.swaps.get(&id)?;
+        Some(Deadlines::new(
+            record.opened_at?,
+            &record.start.times,
+            &self.profile,
+        ))
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = &Record> {
+        self.swaps.values().filter(|record| record.outcome.is_none())
+    }
+
+    /// Looks at the chains and does one thing for this swap. Call it again at once after [`Step::Moved`], and after a
+    /// short time otherwise.
+    pub fn step(&mut self, id: SwapId, chains: &mut Chains<'_>) -> Result<Step, EngineError> {
+        self.check()?;
+        let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
+        if let Some(outcome) = record.outcome {
+            return Ok(Step::Finished(outcome));
+        }
+        let view = self.look(record, chains)?;
+
+        // An OMB payment that may be out must get into a block, whatever else happens. Only then is it certain where
+        // these OMB are.
+        let missing = view.omb.is_some_and(|omb| omb.arrival == Arrival::Missing);
+        if let Some(payment) = &record.payment
+            && record.payment_out
+            && !record.payment_impossible
+            && missing
+            && chains.ombre.send_payment(payment) == Ok(Sending::Impossible)
+        {
+            self.save(id, chains.clock, Entry::PaymentImpossible)?;
+            return Ok(Step::Moved);
+        }
+
+        let entry = match decide::next(record, &view, &self.profile) {
+            Next::Wait(what) => return Ok(Step::Waiting(what)),
+            Next::Save(entry) => entry,
+            Next::Send {
+                call,
+                directly,
+                through_ethereum,
+            } => {
+                let Some(evm) = &view.evm else {
+                    return Ok(Step::Waiting(Waiting::EvmNode));
+                };
+                return self.send(id, call, directly, through_ethereum, evm, chains);
+            }
+            Next::MakePayment => {
+                if self.wallet_is_busy(id, chains) {
+                    return Ok(Step::Waiting(Waiting::Wallet));
+                }
+                let address = record.joint_address().unwrap_or_default();
+                match chains.ombre.make_payment(address, record.start.deal.omb_amount) {
+                    Ok(payment) => Entry::Payment(payment),
+                    Err(error) => return Ok(Step::NoAnswer(error)),
+                }
+            }
+            Next::Collect => match collect(record, chains)? {
+                Ok(Some(txid)) => Entry::Collected { txid },
+                Ok(None) => return Ok(Step::Waiting(Waiting::Collecting)),
+                Err(error) => return Ok(Step::NoAnswer(error)),
+            },
+        };
+        self.save(id, chains.clock, entry)?;
+        Ok(Step::Moved)
+    }
+
+    /// Ends a swap for which this side has paid nothing. The other side loses nothing either: a buyer who has opened
+    /// the escrow gets the payment back.
+    pub fn cancel(&mut self, id: SwapId, clock: u64) -> Result<(), EngineError> {
+        self.check()?;
+        let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
+        if record.outcome.is_some() || record.has_signed(Call::Open) || record.payment_out {
+            return Err(EngineError::TooLate);
+        }
+        self.save(id, clock, Entry::Finished(Outcome::NothingPaid))
+    }
+
+    /// Begins a swap. A seller knows the other side's keys at once, a buyer does not.
+    pub(crate) fn begin(
+        &mut self,
+        clock: u64,
+        start: Start,
+        agreed: Option<Entry>,
+    ) -> Result<SwapId, EngineError> {
+        self.check()?;
+        let id = SwapId(
+            self.swaps
+                .keys()
+                .last()
+                .map_or(1, |last| last.0.saturating_add(1)),
+        );
+        let mut record = Record::new(start)?;
+        let mut lines = vec![line(id, clock, record.start.encode())];
+        if let Some(entry) = agreed {
+            lines.push(line(id, clock, entry.encode()));
+            record.apply(clock, entry)?;
+        }
+        self.write(&lines)?;
+        self.swaps.insert(id, record);
+        Ok(id)
+    }
+
+    /// Changes what is known about a swap, on the disk and then in memory.
+    pub(crate) fn save(&mut self, id: SwapId, clock: u64, entry: Entry) -> Result<(), EngineError> {
+        self.check()?;
+        let line = line(id, clock, entry.encode());
+        let record = self.swaps.get_mut(&id).ok_or(EngineError::UnknownSwap)?;
+        record.apply(clock, entry)?;
+        self.write(&[line])
+    }
+
+    fn write(&mut self, lines: &[Line]) -> Result<(), EngineError> {
+        if let Err(error) = self.journal.append(lines) {
+            self.broken = Some(error);
+        }
+        self.check()
+    }
+
+    fn check(&self) -> Result<(), EngineError> {
+        self.broken.clone().map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    /// Reads everything about one swap from both chains.
+    fn look(&self, record: &Record, chains: &mut Chains<'_>) -> Result<View, EngineError> {
+        let mut view = View {
+            clock: chains.clock,
+            evm: None,
+            omb: None,
+        };
+        let Some(agreed) = &record.agreed else {
+            return Ok(view);
+        };
+        view.omb = look_at_omb(record, agreed, chains);
+        let place = Place {
+            account: record.account(),
+            asset: agreed.terms.asset,
+            factory: record.start.deal.factory,
+            escrow: Some((agreed.escrow, &agreed.terms)),
+        };
+        if let Ok(evm) = chains.evm.look(&place) {
+            check_evm(&evm, record)?;
+            view.evm = Some(evm);
+        }
+        Ok(view)
+    }
+
+    /// Whether another OMB payment is on its way. Two at the same time could use the same coins.
+    fn wallet_is_busy(&self, id: SwapId, chains: &mut Chains<'_>) -> bool {
+        let others = self
+            .swaps
+            .iter()
+            .filter(|(other, record)| **other != id && record.outcome.is_none());
+        others
+            .map(|(_, record)| record)
+            .any(|record| match &record.agreed {
+                Some(agreed) if record.payment.is_some() && !record.delivered => {
+                    let omb = look_at_omb(record, agreed, chains);
+                    !omb.is_some_and(|omb| matches!(omb.arrival, Arrival::Block | Arrival::Confirmed))
+                }
+                _ => false,
+            })
+    }
+
+    /// Brings a transaction into a block. It is signed with the next number of the account. So of all transactions
+    /// that are not in a block yet, only one can ever run.
+    fn send(
+        &mut self,
+        id: SwapId,
+        call: Call,
+        directly: bool,
+        through_ethereum: Option<u64>,
+        evm: &EvmView,
+        chains: &mut Chains<'_>,
+    ) -> Result<Step, EngineError> {
+        let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
+        let same = || record.signed.iter().filter(|signed| signed.call == call);
+        let open = || same().filter(|signed| signed.nonce == evm.nonce);
+
+        if let Some(signed) = open().rfind(|signed| signed.max_fee >= evm.gas_price) {
+            let patience = self.profile.stuck_after;
+            let first = open().map(|signed| signed.at).min().unwrap_or(signed.at);
+            let waited = chains.clock.saturating_sub(first);
+            // Shortly before the last moment, one try has to be enough.
+            let hurry = through_ethereum.is_some_and(|until| {
+                waited > 0 && evm.real_time(chains.clock) > until.saturating_sub(patience)
+            });
+            let stuck = !evm.alive || waited >= patience || hurry;
+            // One way may work while the other one does not.
+            let first_way = if directly {
+                chains.evm.send(&signed.raw)
+            } else {
+                Ok(())
+            };
+            let second_way = if through_ethereum.is_some() && stuck {
+                chains.evm.send_through_ethereum(&signed.raw)
+            } else {
+                Ok(())
+            };
+            return Ok(match first_way.and(second_way) {
+                Ok(()) => Step::Waiting(Waiting::Transaction(call)),
+                Err(error) => Step::NoAnswer(error),
+            });
+        }
+
+        // Earlier ones were in a block and had no effect. The pauses get longer, so that this does not use up the ETH.
+        let failed = same().filter(|signed| signed.nonce < evm.nonce);
+        if let Some(last) = failed.clone().map(|signed| signed.at).max() {
+            let doublings = u32::try_from(failed.count().saturating_sub(1)).unwrap_or(u32::MAX);
+            let pause = 2u64
+                .checked_pow(doublings)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(self.profile.stuck_after);
+            if chains.clock.saturating_sub(last) < pause.min(LONGEST_PAUSE) {
+                return Ok(Step::Waiting(Waiting::NextTry(call)));
+            }
+        }
+
+        let Some(agreed) = &record.agreed else {
+            return Err(EngineError::Contradiction("a call without keys"));
+        };
+        let gas_limit = self.profile.gas_limit(call, evm.data_gas);
+        let payment = if call == Call::Open && agreed.terms.asset == ETH {
+            agreed.terms.amount
+        } else {
+            0
+        };
+        let affordable = evm.eth.saturating_sub(payment) / u128::from(gas_limit.max(1));
+        let max_fee = evm
+            .gas_price
+            .saturating_mul(self.profile.fee_margin.into())
+            .min(affordable);
+        if max_fee < evm.gas_price {
+            return Ok(Step::Waiting(Waiting::Fees));
+        }
+        let order = Order {
+            call,
+            chain_id: record.start.deal.chain_id,
+            account: record.account(),
+            nonce: evm.nonce,
+            factory: record.start.deal.factory,
+            escrow: agreed.escrow,
+            terms: &agreed.terms,
+            open_between: (
+                chains.clock.saturating_sub(self.profile.clock_tolerance),
+                record.start.open_by,
+            ),
+            secret: matches!(call, Call::Claim | Call::Refund).then_some(&record.start.spend),
+            gas_limit,
+            max_fee,
+        };
+        match chains.evm.sign(&order) {
+            Ok(signed) => {
+                let (nonce, hash, raw) = (evm.nonce, signed.hash, signed.raw);
+                self.save(
+                    id,
+                    chains.clock,
+                    Entry::Signed {
+                        call,
+                        nonce,
+                        max_fee,
+                        hash,
+                        raw,
+                    },
+                )?;
+                Ok(Step::Moved)
+            }
+            Err(error) => Ok(Step::NoAnswer(error)),
+        }
+    }
+}
+
+fn line(swap: SwapId, time: u64, (kind, content): (&str, Vec<u8>)) -> Line {
+    Line {
+        swap,
+        time,
+        kind: kind.into(),
+        content,
+    }
+}
+
+fn watch<'a>(record: &'a Record, agreed: &'a Agreed) -> Watch<'a> {
+    Watch {
+        joint: &agreed.joint,
+        address: &agreed.address,
+        from_height: record.start.from_height,
+    }
+}
+
+/// What this side's own node shows at the joint address, if the node can be trusted with that.
+fn look_at_omb(record: &Record, agreed: &Agreed, chains: &mut Chains<'_>) -> Option<OmbView> {
+    let deal = &record.start.deal;
+    check_ombre(deal.network, chains)?;
+    let incoming = chains.ombre.incoming(&watch(record, agreed)).ok()?;
+    Some(OmbView::new(&incoming, deal.omb_amount, deal.omb_confirmations))
+}
+
+/// The height of the user's own Ombre node, if it is on the right network and has all blocks.
+pub(crate) fn check_ombre(network: Network, chains: &mut Chains<'_>) -> Option<u64> {
+    let node = chains.ombre.node().ok()?;
+    let right = node.nettype == network.nettype() && node.genesis == network.genesis();
+    (right && node.synchronized).then_some(node.height)
+}
+
+/// The contract and this program must agree on whose turn it is, and nothing final can have been undone.
+fn check_evm(evm: &EvmView, record: &Record) -> Result<(), EngineError> {
+    let deal = &record.start.deal;
+    if evm.chain_id != deal.chain_id {
+        return Err(EngineError::Contradiction("the node belongs to another chain"));
+    }
+    let fits = |s: &Snapshot| {
+        let age = s.time.checked_sub(s.opened_at);
+        let expected = age.map(|age| turn(s.state, age, deal.t1_seconds, deal.t2_seconds));
+        let exists = s.state != EscrowState::None;
+        exists == (s.opened_at != 0) && expected == Some(s.turn)
+    };
+    let (latest, fixed) = (&evm.latest, &evm.fixed);
+    let follows = fixed.time <= latest.time
+        && match fixed.state {
+            EscrowState::None => true,
+            EscrowState::Open => latest.state != EscrowState::None,
+            EscrowState::Ready => !matches!(latest.state, EscrowState::None | EscrowState::Open),
+            EscrowState::Claimed | EscrowState::Refunded => latest.state == fixed.state,
+        };
+    if !fits(latest) || !fits(fixed) || !follows {
+        return Err(EngineError::Contradiction("the node's answers about the escrow"));
+    }
+    Ok(())
+}
+
+/// Collects the OMB with the keys of both sides.
+fn collect(
+    record: &Record,
+    chains: &mut Chains<'_>,
+) -> Result<Result<Option<swap_keys::Word>, NoAnswer>, EngineError> {
+    let (Some(agreed), Some(revealed)) = (&record.agreed, &record.revealed) else {
+        return Err(EngineError::Contradiction(
+            "nothing can be collected without both halves of the key",
+        ));
+    };
+    let key = agreed
+        .joint
+        .spend_key(&record.start.spend, revealed)
+        .map_err(|_| EngineError::Contradiction("the two halves of the key do not fit"))?;
+    Ok(chains
+        .ombre
+        .collect(&watch(record, agreed), &key, &record.start.own_address))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swap_keys::*;
+
+    const PROFILE: ChainProfile = ChainProfile {
+        network: Network::Regtest,
+        factory: Some([0xfa; 20]),
+        ..ChainProfile::ARBITRUM_ONE
+    };
+
+    fn start() -> Start {
+        let deal = Deal {
+            network: Network::Regtest,
+            omb_amount: 5000,
+            omb_confirmations: 20,
+            chain_id: ARBITRUM_ONE,
+            factory: [0xfa; 20],
+            asset: ETH,
+            asset_amount: 1000,
+            buyer: [1; 20],
+            seller: [2; 20],
+            t1_seconds: T1_SECONDS,
+            t2_seconds: T2_SECONDS,
+            buyer_nonce: [3; 32],
+            seller_nonce: [4; 32],
+        };
+        Start {
+            role: Role::Buyer,
+            deal,
+            times: *PROFILE.times(20).unwrap(),
+            open_by: 100,
+            from_height: 7,
+            own_address: "own".into(),
+            spend: SpendShare::generate().unwrap(),
+            view: ViewShare::generate().unwrap(),
+        }
+    }
+
+    fn open(journal: Journal) -> Engine {
+        let limits = Limits {
+            omb_per_swap: 5000,
+            swaps: 1,
+            confirmations: Vec::new(),
+        };
+        Engine::open(journal, PROFILE, limits, 50).unwrap()
+    }
+
+    fn agreed() -> Entry {
+        let (public, view) = (
+            SpendShare::generate().unwrap().public(),
+            ViewShare::generate().unwrap(),
+        );
+        Entry::Agreed { public, view }
+    }
+
+    #[test]
+    fn after_a_full_disk_the_engine_does_nothing_more() {
+        let mut engine = open(Journal::in_memory().unwrap());
+        let id = engine.begin(1, start(), Some(agreed())).unwrap();
+        engine.journal.limit_size();
+        let mut saved = 0;
+        let error = loop {
+            let raw = vec![7; 1000];
+            let entry = Entry::Signed {
+                call: Call::Open,
+                nonce: 0,
+                max_fee: 1,
+                hash: [0; 32],
+                raw,
+            };
+            match engine.save(id, 2, entry) {
+                Ok(()) => saved += 1,
+                Err(error) => break error,
+            }
+            assert!(saved < 1000);
+        };
+        assert!(matches!(error, EngineError::Journal(_)), "{error}");
+        // From now on, it is not certain what is on the disk. So nothing works any more, not even something small.
+        assert_eq!(engine.save(id, 3, Entry::Opened { at: 5 }), Err(error.clone()));
+        assert_eq!(engine.cancel(id, 3), Err(error.clone()));
+        assert_eq!(engine.begin(3, start(), None), Err(error));
+        // After a new start, exactly what was saved is there.
+        let engine = open(engine.into_journal());
+        assert_eq!(engine.swap(id).unwrap().transactions().len(), saved);
+        assert_eq!(engine.unfinished(), [id]);
+    }
+
+    #[test]
+    fn every_entry_survives_a_new_start() {
+        let share = || SpendShare::generate().unwrap();
+        let (own, other) = (start(), share());
+        let own_spend = *own.spend.to_bytes();
+        let calls = [
+            Call::Approve(0),
+            Call::Approve(u128::MAX),
+            Call::Open,
+            Call::Refund,
+            Call::Payout,
+        ];
+        let signed = calls.map(|call| Entry::Signed {
+            call,
+            nonce: u64::MAX,
+            max_fee: u128::MAX,
+            hash: [9; 32],
+            raw: vec![1, 2, 3],
+        });
+        let mut engine = open(Journal::in_memory().unwrap());
+        let keys = Entry::Agreed {
+            public: other.public(),
+            view: ViewShare::generate().unwrap(),
+        };
+        let id = engine.begin(1, own, Some(keys)).unwrap();
+        for entry in signed.into_iter().chain([
+            Entry::Opened { at: 77 },
+            Entry::Revealed(SpendShare::from_bytes(&other.to_bytes()).unwrap()),
+            Entry::Collected { txid: [8; 32] },
+            Entry::Finished(Outcome::Swapped),
+        ]) {
+            engine.save(id, 60, entry).unwrap();
+        }
+        let before = engine
+            .swap(id)
+            .map(|r| (r.escrow(), r.deal_id(), r.transactions().to_vec()))
+            .unwrap();
+        let engine = open(engine.into_journal());
+        let record = engine.swap(id).unwrap();
+        assert_eq!(
+            (record.escrow(), record.deal_id(), record.transactions().to_vec()),
+            before
+        );
+        assert_eq!(
+            record.transactions().iter().map(|tx| tx.call).collect::<Vec<_>>(),
+            calls
+        );
+        assert_eq!(record.transactions()[0].at, 60);
+        assert_eq!(*record.start.spend.to_bytes(), own_spend);
+        assert_eq!((record.start.from_height, record.start.open_by), (7, 100));
+        assert_eq!(record.start.times, *PROFILE.times(20).unwrap());
+        assert_eq!((record.opened_at, record.collected), (Some(77), Some([8; 32])));
+        assert_eq!(
+            (record.revealed.is_some(), record.outcome()),
+            (true, Some(Outcome::Swapped))
+        );
+        assert_eq!(engine.deadlines(id).unwrap().t1, 77 + u64::from(T1_SECONDS));
+    }
+
+    #[test]
+    fn the_entries_about_an_omb_payment_survive_a_new_start() {
+        let before = || {
+            let payment = Entry::Payment(crate::chain::Payment {
+                txid: [6; 32],
+                data: vec![1, 2, 3],
+            });
+            vec![Entry::Opened { at: 77 }, payment, Entry::PaymentOut]
+        };
+        let what_is_known = |record: &Record| {
+            (
+                record.payment.clone(),
+                record.payment_out,
+                record.payment_impossible,
+                record.delivered,
+                record.outcome,
+            )
+        };
+        for after in [
+            vec![Entry::Delivered],
+            vec![Entry::PaymentImpossible],
+            vec![Entry::PaymentImpossible, Entry::Finished(Outcome::NothingPaid)],
+        ] {
+            let mut engine = open(Journal::in_memory().unwrap());
+            let own = Start {
+                role: Role::Seller,
+                ..start()
+            };
+            let id = engine.begin(1, own, Some(agreed())).unwrap();
+            let count = 5 + after.len();
+            for entry in before().into_iter().chain(after) {
+                engine.save(id, 60, entry).unwrap();
+            }
+            let known = what_is_known(engine.swap(id).unwrap());
+            let engine = open(engine.into_journal());
+            assert_eq!(what_is_known(engine.swap(id).unwrap()), known);
+            assert_eq!(engine.journal.lines().unwrap().len(), count);
+        }
+    }
+
+    #[test]
+    fn entries_that_do_not_fit_are_refused() {
+        let signed = |call| Entry::Signed {
+            call,
+            nonce: 0,
+            max_fee: 1,
+            hash: [0; 32],
+            raw: Vec::new(),
+        };
+        let payment = || {
+            Entry::Payment(crate::chain::Payment {
+                txid: [0; 32],
+                data: Vec::new(),
+            })
+        };
+        let with = |role, entries: Vec<Entry>| {
+            let mut record = Record::new(Start { role, ..start() }).unwrap();
+            for entry in entries {
+                record.apply(1, entry).unwrap();
+            }
+            record
+        };
+        let opened = || Entry::Opened { at: 5 };
+        let paid = || vec![agreed(), opened(), payment(), Entry::PaymentOut];
+        let cases: Vec<(Record, Entry)> = vec![
+            (with(Role::Buyer, vec![]), opened()),
+            (with(Role::Buyer, vec![]), signed(Call::Open)),
+            (
+                with(Role::Buyer, vec![]),
+                Entry::Revealed(SpendShare::generate().unwrap()),
+            ),
+            (with(Role::Buyer, vec![agreed()]), agreed()),
+            (with(Role::Buyer, vec![agreed()]), Entry::Start(Box::new(start()))),
+            (with(Role::Buyer, vec![agreed()]), signed(Call::Claim)),
+            (with(Role::Buyer, vec![agreed(), opened()]), payment()),
+            (
+                with(Role::Buyer, vec![agreed(), opened()]),
+                Entry::Collected { txid: [0; 32] },
+            ),
+            (
+                with(Role::Buyer, vec![agreed(), signed(Call::Refund)]),
+                signed(Call::Ready),
+            ),
+            (
+                with(Role::Buyer, vec![agreed(), opened()]),
+                Entry::Revealed(SpendShare::generate().unwrap()),
+            ),
+            (
+                with(Role::Buyer, vec![Entry::Finished(Outcome::NothingPaid)]),
+                agreed(),
+            ),
+            (with(Role::Seller, vec![agreed()]), payment()),
+            (with(Role::Seller, vec![agreed(), opened()]), Entry::PaymentOut),
+            (with(Role::Seller, vec![agreed(), opened(), payment()]), payment()),
+            (
+                with(Role::Seller, vec![agreed(), opened(), payment()]),
+                Entry::Delivered,
+            ),
+            (
+                with(Role::Seller, vec![agreed(), opened(), payment()]),
+                Entry::PaymentImpossible,
+            ),
+            (with(Role::Seller, paid()), Entry::PaymentOut),
+            (with(Role::Seller, paid()), signed(Call::Claim)),
+            (with(Role::Seller, paid()), signed(Call::Refund)),
+            (with(Role::Seller, paid()), signed(Call::Ready)),
+            (with(Role::Seller, paid()), signed(Call::Open)),
+            (with(Role::Seller, paid()), signed(Call::Approve(1))),
+            (with(Role::Seller, paid()), Entry::Finished(Outcome::NothingPaid)),
+        ];
+        for (number, (mut record, entry)) in cases.into_iter().enumerate() {
+            assert!(record.apply(2, entry).is_err(), "case {number}");
+        }
+        // When the OMB have been collected, the swap is over on the EVM chain.
+        let (own, other) = (start(), SpendShare::generate().unwrap());
+        let mut record = Record::new(own).unwrap();
+        for entry in [
+            Entry::Agreed {
+                public: other.public(),
+                view: ViewShare::generate().unwrap(),
+            },
+            Entry::Revealed(other),
+            Entry::Collected { txid: [0; 32] },
+        ] {
+            record.apply(1, entry).unwrap();
+        }
+        for call in [Call::Open, Call::Refund, Call::Payout] {
+            assert!(record.apply(2, signed(call)).is_err(), "{call}");
+        }
+        // An impossible payment is as good as none, and a delivered one cannot become impossible.
+        let mut record = with(Role::Seller, paid());
+        record.apply(2, Entry::PaymentImpossible).unwrap();
+        assert!(record.apply(3, Entry::Delivered).is_err());
+        record.apply(3, Entry::Finished(Outcome::NothingPaid)).unwrap();
+        let mut record = with(Role::Seller, paid());
+        record.apply(2, Entry::Delivered).unwrap();
+        record.apply(3, signed(Call::Claim)).unwrap();
+        assert!(record.apply(4, Entry::PaymentImpossible).is_err());
+    }
+
+    #[test]
+    fn a_journal_of_another_chain_is_refused() {
+        let mut engine = open(Journal::in_memory().unwrap());
+        engine.begin(1, start(), None).unwrap();
+        let other = ChainProfile {
+            chain_id: 1,
+            ..PROFILE
+        };
+        let limits = Limits {
+            omb_per_swap: 1,
+            swaps: 1,
+            confirmations: Vec::new(),
+        };
+        let result = Engine::open(engine.into_journal(), other, limits, 50);
+        assert_eq!(
+            result.err(),
+            Some(EngineError::Contradiction("the journal belongs to another chain"))
+        );
+    }
+}

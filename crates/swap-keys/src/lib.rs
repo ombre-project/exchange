@@ -55,6 +55,7 @@ compile_error!(
 
 mod address;
 mod deal;
+mod escrow;
 mod hash;
 mod joint;
 mod keys;
@@ -64,6 +65,7 @@ mod proof;
 pub use deal::{
     ARBITRUM_ONE, Deal, DealError, DealId, EvmAddress, OMB_CONFIRMATIONS, Role, T1_SECONDS, T2_SECONDS,
 };
+pub use escrow::EscrowTerms;
 pub use hash::Word;
 pub use joint::JointAccount;
 pub use keys::{JointSpendKey, JointViewKey, KeyError, PublicShare, SecretKey, SpendShare, ViewShare, kind};

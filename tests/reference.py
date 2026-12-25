@@ -6,12 +6,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # A second implementation of what crates/swap-keys does, written from docs/protocol.md in plain Python: curve points,
-# hashes, deals, proofs and addresses. It shares no code with the Rust library. It is slow, and it does not protect
-# secrets, so it is only for tests.
+# hashes, deals, proofs and addresses, and of the messages of crates/swap-engine. It shares no code with the Rust
+# libraries. It is slow, and it does not protect secrets, so it is only for tests.
 #
 # Three implementations check the same file, tests/vectors.txt:
 #   - this script computes the values in the file again and compares them;
-#   - crates/swap-keys/tests/vectors.rs does the same with the Rust library;
+#   - crates/swap-keys/tests/vectors.rs and crates/swap-engine/tests/document.rs do the same with the Rust libraries;
 #   - the tests in contracts/test do it with the escrow contract, as far as the contract needs them.
 # The script also checks the token addresses in docs/protocol.md, whose capital letters are a checksum (EIP-55).
 #
@@ -175,6 +175,54 @@ def proof_is_valid(proof: bytes, role: str, deal: bytes, key: bytes) -> bool:
     expected = add(multiply(z, BASE), negate(multiply(challenge(role, deal, key, r), point)))
     return expected != IDENTITY and encode(expected) == r
 
+def escrow_terms(deal: dict[str, str], buyer_key: bytes, seller_key: bytes) -> bytes:
+    """The nine words of an escrow, from the deal and the public shares of both sides"""
+    accounts = b"".join(bytes(12) + bytes.fromhex(deal[field]) for field in ("buyer", "seller", "asset"))
+    return (accounts + word(int(deal["asset_amount"])) + keccak256(buyer_key) + keccak256(seller_key)
+            + word(int(deal["t1_seconds"])) + word(int(deal["t2_seconds"])) + deal_id(deal))
+
+def created(creator: bytes) -> bytes:
+    """The address of the first contract that a contract creates (CREATE with nonce 1)"""
+    return keccak256(b"\xd6\x94" + creator + b"\x01")[12:]
+
+def created2(creator: bytes, salt: bytes, code: bytes) -> bytes:
+    """The address of a contract by EIP-1014 (CREATE2)"""
+    return keccak256(b"\xff" + creator + salt + keccak256(code))[12:]
+
+def escrow_address(factory: bytes, terms: bytes) -> bytes:
+    code = bytes.fromhex("3d602d80600a3d3981f3363d3d373d3d3d363d73") + created(factory)   # EIP-1167
+    return created2(factory, keccak256(terms), code + bytes.fromhex("5af43d82803e903d91602b57fd5bf3"))
+
+def turn(state: str, age: int, t1: int, t2: int) -> str:
+    """Who can take the payment of an escrow: the second table in section 5"""
+    if state not in ("open", "ready"):
+        return "nobody"
+    before_t1, before_t2 = age < t1, age < t2
+    if not before_t2:
+        return "buyer"
+    return "buyer" if before_t1 and state == "open" else "seller"
+
+def talk(deal: dict[str, str], secrets: dict[str, int], reserve: tuple[str, str], open_by: int) -> list[bytes]:
+    """The four messages with which the buyer takes the seller's offer (section 7)"""
+    def long(text: str) -> bytes:
+        return len(text).to_bytes(8, "big") + text.encode("ascii")
+    messages, identifier = [], deal_id(deal)
+    def say(body: bytes) -> None:
+        step, before = len(messages) + 1, keccak256(messages[-1]) if messages else bytes(32)
+        messages.append(bytes([1, step]) + (identifier if messages else bytes(32)) + before + body)
+    def keys(role: str, share: str, view: str, nonce: str) -> bytes:
+        return (public_key(secrets[share]) + prove(secrets[share], secrets[nonce], role, identifier)
+                + secrets[view].to_bytes(32, "little"))
+    say(bytes([ROLES["buyer"]]) + int(deal["omb_amount"]).to_bytes(8, "big") + bytes.fromhex(deal["asset"])
+        + int(deal["asset_amount"]).to_bytes(16, "big") + int(deal["omb_confirmations"]).to_bytes(4, "big")
+        + bytes.fromhex(deal["buyer"] + deal["buyer_nonce"]))
+    say(bytes.fromhex(deal["seller"] + deal["seller_nonce"]) + open_by.to_bytes(8, "big"))
+    say(keys("buyer", "a", "v", "buyer nonce"))
+    joint = address(deal["network"], public_key((secrets["a"] + secrets["b"]) % L),
+                    public_key((secrets["v"] + secrets["w"]) % L))
+    say(keys("seller", "b", "w", "seller nonce") + long(joint) + long(reserve[0]) + long(reserve[1]))
+    return messages
+
 # ------------------------------------------------------------------ Addresses
 DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 DIGITS_FOR_BYTES = (0, 2, 3, 5, 6, 7, 9, 10, 11)
@@ -196,9 +244,9 @@ def address(network: str, spend_key: bytes, view_key: bytes) -> str:
 
 # ------------------------------------------------------------------ The vectors
 HEADER = """\
-# Test vectors for the keys of Ombre Exchange. tests/reference.py wrote this file and checks it. The Rust library and
-# the escrow contract check it, too (crates/swap-keys/tests/vectors.rs, contracts/test). Every secret in it is
-# public: never use one for real money.
+# Test vectors for Ombre Exchange. tests/reference.py wrote this file and checks it. The Rust libraries and the escrow
+# contract check it, too (crates/swap-keys/tests/vectors.rs, crates/swap-engine/tests/document.rs, contracts/test).
+# Every secret in it is public: never use one for real money.
 #
 # One vector per line, fields separated by spaces. Points, proofs and wallet keys are in Ombre's little-endian bytes;
 # secrets are uint256 words, big-endian, the way the escrow contract takes them.
@@ -213,6 +261,10 @@ HEADER = """\
 #   bad-proof <deal name> <role> <public key> <proof> <reason>
 #   joint <buyer secret> <seller secret> <buyer view secret> <seller view secret> <wallet spend key>
 #         <wallet view key> <mainnet address> <testnet address> <stagenet address>
+#   escrow <deal name> <buyer secret> <seller secret> <factory> <nine words of the terms> <IMPLEMENTATION() of the
+#          factory> <address of the escrow>
+#   turn <state> <seconds after the opening> <T1> <T2> <whose turn it is>
+#   message <number> <bytes>: the talk for the deal `eth`, in which the buyer takes the seller's offer
 #
 # A chain is one hash over the commitments of many secrets. It starts as 0, and each commitment c turns the chain h
 # into Keccak-256(h, c).
@@ -358,6 +410,22 @@ def vector_lines(long_series: list[str]) -> list[str]:
             sys.exit(f"reference.py is wrong: Ombre's test wallet {i} gives {addresses[0]}")
         lines.append(" ".join(["joint", *(word(share).hex() for share in shares), spend.to_bytes(32, "little").hex(),
                                view.to_bytes(32, "little").hex(), *addresses]))
+
+    for i, (name, deal) in enumerate(deals.items()):
+        buyer, seller = sample("escrow buyer", i), sample("escrow seller", i)
+        factory, terms = bytes.fromhex(deal["factory"]), escrow_terms(deal, public_key(buyer), public_key(seller))
+        lines.append(f"escrow {name} {word(buyer).hex()} {word(seller).hex()} {factory.hex()} {terms.hex()} "
+                     f"{created(factory).hex()} {escrow_address(factory, terms).hex()}")
+
+    for t1, t2 in ((108_000, 201_600), (1, 2), (2**32 - 2, 2**32 - 1)):
+        ages = sorted({0, 1, t1 - 1, t1, t1 + 1, t2 - 1, t2, t2 + 1, 2**33})
+        lines += [f"turn {state} {age} {t1} {t2} {turn(state, age, t1, t2)}"
+                  for state in ("open", "ready", "claimed", "refunded") for age in ages]
+
+    secrets = {name: sample(f"talk {name}", 0) for name in ("a", "b", "v", "w", "buyer nonce", "seller nonce")}
+    reserve = OMBRE_WALLETS[0][2], "ReserveProofV2" + base58(keccak256(b"no real proof") * 8)
+    for number, message in enumerate(talk(deals["eth"], secrets, reserve, 1_800_001_800), 1):
+        lines.append(f"message {number} {message.hex()}")
     return lines
 
 # ------------------------------------------------------------------ The checks
@@ -371,6 +439,10 @@ def check_self() -> int:
         # RFC 8032, section 7.1, test 1: the scalar is the clamped first half of SHA-512 of the seed
         (encode(multiply(0x4FE94D9006F020A5A3C080D96827FFFD3C010AC0F12E7A42CB33284F86837C30, BASE)).hex(),
          "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+        # EIP-1014, example 1, and the second contract of an account that is known from Ethereum's early days
+        (created2(bytes(20), bytes(32), b"\0").hex(), "4d1a2e2bb4f88f0250f26ffff098b0b30b26bf38"),
+        (created(bytes.fromhex("6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0")).hex(),
+         "343c43a37d37dff08ae8c4a11544c718abb4fcf8"),
     )
     for got, expected in known:
         if got != expected:
