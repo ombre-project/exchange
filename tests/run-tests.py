@@ -11,13 +11,17 @@
 # Exit code: 0 when everything passed, 1 when anything did not, 130 after Ctrl+C.
 #
 # The tests need no network. Before the first run, `cargo fetch --locked` gets the Rust packages, and a C compiler,
-# Foundry and solc 0.8.39 must be installed (README.md). No test needs much memory. Compiling the Rust code does, for a
-# few seconds: up to 3 GB on a computer with 16 cores. A test that runs longer than LIMIT is stopped, and no test leaves
-# a process behind.
+# Foundry and solc 0.8.39 must be installed (README.md).
+#
+# The tests of crates/swap-nodes start real nodes: Foundry's Anvil and Ombre's programs. All of them listen only on
+# 127.0.0.1, on ports from 21000 to 25999, and keep their files in target/tmp. One test needs up to 700 MB, and as many
+# run at once as the memory and the cores allow. Compiling the Rust code needs up to 3 GB for a few seconds on a
+# computer with 16 cores. A command that runs longer than LIMIT is stopped, and no test leaves a process behind.
 #
 # Run from the repository folder:
-#   python3.15 tests/run-tests.py [--ombre-bin FOLDER]    FOLDER holds ombre-wallet-rpc (~/ombre/build/release/bin)
-#   python3.15 tests/run-tests.py --no-wallet             leaves out the check with Ombre's wallet
+#   python3.15 tests/run-tests.py [--ombre-bin FOLDER]    FOLDER holds ombred and ombre-wallet-rpc
+#                                                         (~/ombre/build/release/bin)
+#   python3.15 tests/run-tests.py --no-wallet             leaves out everything that needs Ombre's programs
 import sys
 
 if sys.version_info < (3, 15):
@@ -26,8 +30,10 @@ import argparse, os, re, shutil, signal, subprocess, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LIMIT = 900   # seconds
+LIMIT = 1800   # seconds
 WIDTH = 100
+NEED_OMBRE = {"ombre", "swaps"}   # these test files of crates/swap-nodes need Ombre's programs
+PORTS = range(21000, 27000)       # every program that a test starts listens on some of these
 
 def start_line(path: str) -> str:
     line = f"=== {time.strftime('%H:%M:%S')} {path} ==="
@@ -47,11 +53,12 @@ class Results:
             self.failed.append(path)
             print("".join(output), flush=True)
 
-def lines_of(command: list[str], failure: list[str], folder: Path = ROOT):
-    """Yields the output of a command line by line. Puts a message into `failure` if it did not end well."""
+def lines_of(command: list[str], failure: list[str], folder: Path = ROOT, more: dict[str, str] = {}):
+    """Yields the output of a command line by line. Puts a message into `failure` if it did not end well. `more` are
+    environment variables for it."""
     # Variables such as FOUNDRY_FUZZ_RUNS would change the tests without a trace.
     environment = {name: value for name, value in os.environ.items() if not name.startswith(("FOUNDRY_", "FORGE_"))}
-    environment |= {"CARGO_TERM_COLOR": "never", "CARGO_TERM_PROGRESS_WHEN": "never", "NO_COLOR": "1"}
+    environment |= {"CARGO_TERM_COLOR": "never", "CARGO_TERM_PROGRESS_WHEN": "never", "NO_COLOR": "1"} | more
     process = subprocess.Popen(command, cwd=folder, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
     def end() -> None:
@@ -80,13 +87,27 @@ def lines_of(command: list[str], failure: list[str], folder: Path = ROOT):
         process.wait()
         process.stdout.close()
 
-def run_cargo(cargo: str, crate: Path, results: Results) -> None:
+def real_nodes(anvil: str, ombre_bin: Path | None) -> tuple[list[str], dict[str, str]]:
+    """What `cargo test` needs for the tests with real nodes: more arguments, and environment variables. Without
+    `ombre_bin`, only those that need nothing of Ombre."""
+    files, more = [], {"ANVIL": anvil}
+    if ombre_bin:
+        more["OMBRE_BIN"] = str(ombre_bin)
+    else:
+        names = {file.stem for file in (ROOT / "crates/swap-nodes/tests").glob("*.rs")} - NEED_OMBRE
+        files = ["--lib", *(word for name in sorted(names) for word in ("--test", name))]
+    available = int(re.search(r"MemAvailable: +(\d+) kB", Path("/proc/meminfo").read_text())[1])
+    at_once = max(1, min(os.process_cpu_count() or 1, available // 1_000_000, 8))
+    return [*files, "--", "--include-ignored", f"--test-threads={at_once}"], more
+
+def run_cargo(cargo: str, crate: Path, results: Results, arguments: list[str] = [], more: dict[str, str] = {}) -> None:
     """Runs the tests of one crate. Cargo names each test file before it runs it, and each one ends with a result."""
     folder = crate.relative_to(ROOT).as_posix()
     path, begin, output, failure = f"{folder} (build)", time.monotonic(), [], []
     print(start_line(path), flush=True)
     failed_before = len(results.failed)
-    for line in lines_of([cargo, "test", "--locked", "--offline", "--no-fail-fast", "--package", crate.name], failure):
+    command = [cargo, "test", "--locked", "--offline", "--no-fail-fast", "--package", crate.name, *arguments]
+    for line in lines_of(command, failure, more=more):
         output.append(line)
         if found := re.match(r" *(?:Running (?:unittests )?(\S+) \(|Doc-tests )", line):
             if "(build)" in path:
@@ -136,28 +157,51 @@ def run_python(script: str, arguments: list[str], results: Results) -> None:
     results.add(script, "Python checks", int(found[1]) if found else 0, time.monotonic() - begin, output + failure,
                 found is not None and not failure)
 
+def listening() -> set[int]:
+    """The ports among PORTS on which a program of this user listens."""
+    ports = set()
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        _, address, _, state, _, _, _, user, *_ = line.split()
+        if state == "0A" and int(user) == os.getuid():   # 0A means that somebody listens there
+            ports.add(int(address.split(":")[1], 16))
+    return ports.intersection(PORTS)
+
+def program(name: str, folder: str, advice: str) -> str:
+    """Where a program is, even if its usual folder is not in PATH."""
+    if found := shutil.which(name) or shutil.which(name, path=Path(folder).expanduser()):
+        return found
+    sys.exit(f"{name} not found; install {advice}")
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Runs every test of Ombre Exchange.")
-    parser.add_argument("--ombre-bin", default="~/ombre/build/release/bin", help="folder with ombre-wallet-rpc")
-    parser.add_argument("--no-wallet", action="store_true", help="leave out the check with Ombre's wallet")
+    parser.add_argument("--ombre-bin", default="~/ombre/build/release/bin",
+                        help="folder with ombred and ombre-wallet-rpc")
+    parser.add_argument("--no-wallet", action="store_true", help="leave out everything that needs Ombre's programs")
     options = parser.parse_args()
     ombre_bin = Path(options.ombre_bin).expanduser().resolve()
-    cargo = shutil.which("cargo") or shutil.which("cargo", path=Path("~/.cargo/bin").expanduser())
-    if cargo is None:
-        sys.exit("cargo not found; install Rust first (https://rustup.rs)")
-    forge = shutil.which("forge") or shutil.which("forge", path=Path("~/.foundry/bin").expanduser())
-    if forge is None:
-        sys.exit("forge not found; install Foundry first (https://getfoundry.sh)")
-    if not options.no_wallet and not (ombre_bin / "ombre-wallet-rpc").is_file():
-        sys.exit(f"{ombre_bin}/ombre-wallet-rpc not found; name its folder with --ombre-bin, or use --no-wallet")
+    cargo = program("cargo", "~/.cargo/bin", "Rust first (https://rustup.rs)")
+    foundry = "~/.foundry/bin", "Foundry first (https://getfoundry.sh)"
+    forge, anvil = program("forge", *foundry), program("anvil", *foundry)
+    for name in [] if options.no_wallet else ["ombred", "ombre-wallet-rpc"]:
+        if not (ombre_bin / name).is_file():
+            sys.exit(f"{ombre_bin}/{name} not found; name its folder with --ombre-bin, or use --no-wallet")
 
-    begin, results = time.monotonic(), Results()
+    begin, results, busy = time.monotonic(), Results(), listening()
+    run_forge(forge, results)   # first, because the tests with real nodes use the compiled contracts
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
-        run_cargo(cargo, manifest.parent, results)
-    run_forge(forge, results)
+        crate, real = manifest.parent, ([], {})
+        if crate.name == "swap-nodes":
+            real = real_nodes(anvil, None if options.no_wallet else ombre_bin)
+        run_cargo(cargo, crate, results, *real)
     run_python("tests/reference.py", [], results)
     if not options.no_wallet:
         run_python("tests/wallet_check.py", [str(ombre_bin)], results)
+
+    end = time.monotonic() + 30   # a program that saves something needs a moment
+    while (left := listening() - busy) and time.monotonic() < end:
+        time.sleep(0.1)
+    if left:
+        results.failed.append(f"a program of the tests still listens on {sorted(left)}")
 
     totals = ", ".join(f"{count} {kind}" for kind, count in results.passed.items())
     if results.failed:

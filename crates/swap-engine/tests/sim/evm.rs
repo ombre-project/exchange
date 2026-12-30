@@ -4,6 +4,7 @@
 //! ahead. Transactions can be forced in through Ethereum.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use swap_engine::message::message_hash;
 use swap_engine::*;
 use swap_keys::*;
 
@@ -14,12 +15,17 @@ pub const FACTORY: EvmAddress = [0xfa; 20];
 pub const FORCE_AFTER: u64 = 24 * 3600 + 1800;
 /// After this time, a sequencer that works takes over what waits in the inbox on Ethereum.
 const INBOX_DELAY: u64 = 900;
+/// What was taken out of the inbox and is in no block after this time, had no effect.
+const NO_EFFECT_AFTER: u64 = 1800;
 /// Ethereum's newest final block is this old.
 const ETHEREUM_LAG: u64 = 780;
 const GAS_USED: u128 = 250_000;
+const GWEI: u128 = 1_000_000_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Account {
+    /// The issuer of the token lets nothing in or out.
+    pub frozen: bool,
     pub eth: u128,
     pub token: u128,
     pub allowance: u128,
@@ -132,12 +138,26 @@ impl State {
                 if escrow.turn(time) == Some(side) && right {
                     escrow.state = state;
                     escrow.secret = tx.secret;
-                    self.pay(address, paused);
+                    let winner = if side == Role::Seller {
+                        escrow.terms.seller
+                    } else {
+                        escrow.terms.buyer
+                    };
+                    self.pay(address, winner, paused);
                 }
             }
-            (Call::Payout, Some(escrow)) => {
-                if matches!(escrow.state, EscrowState::Claimed | EscrowState::Refunded) {
-                    self.pay(address, paused);
+            (Call::Payout | Call::PayoutTo(_), Some(escrow)) => {
+                let winner = match escrow.state {
+                    EscrowState::Claimed => Some(escrow.terms.seller),
+                    EscrowState::Refunded => Some(escrow.terms.buyer),
+                    _ => None,
+                };
+                match (tx.call, winner) {
+                    (Call::Payout, Some(winner)) => self.pay(address, winner, paused),
+                    (Call::PayoutTo(to), Some(winner)) if winner == tx.account => {
+                        self.pay(address, to, paused)
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -145,18 +165,13 @@ impl State {
         true
     }
 
-    fn pay(&mut self, address: EvmAddress, paused: bool) {
+    fn pay(&mut self, address: EvmAddress, to: EvmAddress, paused: bool) {
         let escrow = self.escrows.get_mut(&address).unwrap();
-        let winner = if escrow.state == EscrowState::Claimed {
-            escrow.terms.seller
-        } else {
-            escrow.terms.buyer
-        };
         let eth = escrow.terms.asset == [0; 20];
-        if escrow.balance == 0 || (paused && !eth) {
+        let account = self.accounts.entry(to).or_default();
+        if escrow.balance == 0 || (!eth && (paused || account.frozen)) {
             return;
         }
-        let account = self.accounts.entry(winner).or_default();
         *(if eth { &mut account.eth } else { &mut account.token }) += escrow.balance;
         escrow.balance = 0;
         escrow.paid_out = true;
@@ -201,6 +216,37 @@ struct Included {
     paused: bool,
 }
 
+/// The account on Ethereum with which one program pays for all of its swaps.
+#[derive(Clone, Copy, Debug)]
+pub struct Payer {
+    pub nonce: u64,
+    pub eth: u128,
+}
+
+/// A signed transaction on Ethereum. Its raw bytes are a 1 and its number in the list of all of them.
+#[derive(Clone, Copy, Debug)]
+struct EthereumTx {
+    payer: EvmAddress,
+    nonce: u64,
+    gas_limit: u64,
+    max_fee: u128,
+    /// Whether it forces the chain, or puts something into the inbox, and the number of the transaction.
+    force: bool,
+    number: usize,
+}
+
+/// Something in the inbox on Ethereum.
+#[derive(Clone, Copy, Debug)]
+struct Message {
+    sent: u64,
+    number: usize,
+    /// The transaction on Ethereum that put it there, if a program with the engine did that.
+    by: Option<usize>,
+    forced: bool,
+    /// When the chain took it over.
+    taken: Option<u64>,
+}
+
 pub struct EvmChain {
     /// The state after the newest block, and after the newest final one.
     pub latest: State,
@@ -212,8 +258,13 @@ pub struct EvmChain {
     /// The blocks that are not final: the real time and the time of the block.
     blocks: VecDeque<(u64, u64)>,
     pub txs: Vec<Tx>,
-    /// What waits on Ethereum: when it was sent, and the number.
-    inbox: Vec<(u64, usize)>,
+    /// The inbox on Ethereum, and everything that was signed for Ethereum.
+    inbox: Vec<Message>,
+    ethereum_txs: Vec<EthereumTx>,
+    pub payers: HashMap<EvmAddress, Payer>,
+    pub ethereum_price: u128,
+    /// Ethereum takes no transaction of these programs into a block.
+    pub ethereum_full: bool,
     /// What was sent to a sequencer that has stopped. It runs these as soon as it works again.
     queue: Vec<usize>,
     last_block: u64,
@@ -234,7 +285,7 @@ pub struct EvmChain {
     pub gas_price: u128,
     /// The node of this side does not answer.
     pub silent: HashSet<EvmAddress>,
-    /// These accounts have no ETH on Ethereum.
+    /// The programs with these accounts do not know the way through Ethereum.
     pub without_ethereum: HashSet<EvmAddress>,
 }
 
@@ -249,6 +300,10 @@ impl EvmChain {
             blocks: VecDeque::new(),
             txs: Vec::new(),
             inbox: Vec::new(),
+            ethereum_txs: Vec::new(),
+            payers: HashMap::new(),
+            ethereum_price: GWEI,
+            ethereum_full: false,
             queue: Vec::new(),
             last_block: now,
             now,
@@ -302,23 +357,37 @@ impl EvmChain {
                 self.include(number, self.latest_time);
             }
         }
-        // The inbox on Ethereum, in its order. A sequencer that works takes over what is there, and after a day
-        // everybody can force it in.
-        let mut rest = Vec::new();
-        for (sent, number) in std::mem::take(&mut self.inbox) {
+        // The inbox on Ethereum, in its order. A sequencer that works takes over what is there, and otherwise it must
+        // be forced.
+        for i in 0..self.inbox.len() {
+            let Message {
+                sent,
+                number,
+                forced,
+                taken,
+                ..
+            } = self.inbox[i];
             let willing = !self.stopped && !self.ignored.contains(&self.txs[number].account);
-            if (willing && now >= sent + INBOX_DELAY) || now >= sent + FORCE_AFTER {
+            if taken.is_none() && (forced || (willing && now >= sent + INBOX_DELAY)) {
+                self.inbox[i].taken = Some(now);
                 self.latest_time = self.latest_time.max(sent);
                 self.include(number, self.latest_time);
                 if self.blocks.back() != Some(&(now, self.latest_time)) {
                     self.blocks.push_back((now, self.latest_time));
                     self.last_block = now;
                 }
-            } else {
-                rest.push((sent, number));
             }
         }
-        self.inbox = rest;
+        // Whoever does not use the engine forces its own messages in at the first possible moment.
+        if let Some(last) = self
+            .inbox
+            .iter()
+            .rposition(|m| m.by.is_none() && now >= m.sent + FORCE_AFTER)
+        {
+            self.inbox[..=last]
+                .iter_mut()
+                .for_each(|message| message.forced = true);
+        }
         if self.withholds {
             return;
         }
@@ -395,13 +464,107 @@ impl EvmChain {
         }
     }
 
+    /// Puts a transaction into the inbox on Ethereum, for somebody who does not use the engine.
     pub fn send_through_ethereum(&mut self, number: usize) {
-        if !self.inbox.iter().any(|(_, known)| *known == number) {
-            self.inbox.push((self.now, number));
+        if !self.inbox.iter().any(|message| message.number == number) {
+            self.inbox.push(Message {
+                sent: self.now,
+                number,
+                by: None,
+                forced: false,
+                taken: None,
+            });
         }
     }
 
-    pub fn view(&self, place: &Place<'_>) -> EvmView {
+    /// Whether a transaction of this account is in the inbox on Ethereum, and the chain has not taken it over.
+    pub fn waits(&self, account: EvmAddress) -> bool {
+        self.inbox
+            .iter()
+            .any(|message| message.taken.is_none() && self.txs[message.number].account == account)
+    }
+
+    /// What a transaction of the engine needs on Ethereum now.
+    pub fn passage(&self, number: usize, deposits: &[Word]) -> Option<Passage> {
+        let own = |message: &&Message| {
+            let by = message.by.map(|by| message_hash(&ethereum_raw(by)));
+            by.is_some_and(|hash| deposits.contains(&hash))
+        };
+        let mut own = self.inbox.iter().filter(own);
+        let waits = |message: &&Message| message.taken.is_none();
+        let force = match own.clone().find(waits) {
+            Some(message) if message.forced || self.now < message.sent + FORCE_AFTER => return None,
+            Some(_) => true,
+            None if own.any(|m| m.taken.is_some_and(|taken| self.now < taken + NO_EFFECT_AFTER)) => {
+                return None;
+            }
+            None => false,
+        };
+        Some(Passage {
+            force,
+            to: [0x1b; 20],
+            data: (number as u64).to_be_bytes().into(),
+        })
+    }
+
+    pub fn sign_on_ethereum(&mut self, payer: EvmAddress, order: &EthereumOrder<'_>) -> Vec<u8> {
+        let number = u64::from_be_bytes(order.passage.data[..].try_into().unwrap()) as usize;
+        self.ethereum_txs.push(EthereumTx {
+            payer,
+            nonce: order.nonce,
+            gas_limit: order.gas_limit,
+            max_fee: order.max_fee,
+            force: order.passage.force,
+            number,
+        });
+        ethereum_raw(self.ethereum_txs.len() - 1)
+    }
+
+    /// Ethereum takes it into a block at once, unless something is wrong with it.
+    pub fn send_to_ethereum(&mut self, raw: &[u8]) {
+        assert_eq!((raw[0], raw.len()), (1, 9), "a transaction for Ethereum");
+        let by = u64::from_be_bytes(raw[1..].try_into().unwrap()) as usize;
+        let tx = self.ethereum_txs[by];
+        let payer = self.payers.get_mut(&tx.payer).unwrap();
+        let payable = u128::from(tx.gas_limit) * tx.max_fee <= payer.eth;
+        if self.ethereum_full || payer.nonce != tx.nonce || tx.max_fee < self.ethereum_price || !payable {
+            return;
+        }
+        payer.nonce += 1;
+        payer.eth -= GAS_USED * self.ethereum_price;
+        let own = |m: &Message| m.by.is_some() && m.number == tx.number;
+        if tx.force {
+            let last = self
+                .inbox
+                .iter()
+                .rposition(own)
+                .expect("there is something to force");
+            assert!(self.now >= self.inbox[last].sent + FORCE_AFTER, "too early");
+            self.inbox[..=last]
+                .iter_mut()
+                .for_each(|message| message.forced = true);
+            return;
+        }
+        // Only what had no effect may be paid for again.
+        let carried = &self.txs[tx.number];
+        let used = self.latest.accounts[&carried.account].nonce > carried.nonce;
+        let known = self.inbox.iter().rev().find(|m| own(m));
+        let over = known.is_none_or(|m| m.taken.is_some_and(|taken| self.now >= taken + NO_EFFECT_AFTER));
+        assert!(
+            over && !(used && known.is_some()),
+            "paid twice for the same way through Ethereum"
+        );
+        self.inbox.push(Message {
+            sent: self.now,
+            number: tx.number,
+            by: Some(by),
+            forced: false,
+            taken: None,
+        });
+    }
+
+    /// What a program sees that has watched the chain since the given time.
+    pub fn view(&self, place: &Place<'_>, payer: EvmAddress, since: u64) -> EvmView {
         let account = self
             .latest
             .accounts
@@ -412,8 +575,17 @@ impl EvmChain {
             chain_id: ARBITRUM_ONE,
             latest: self.latest.snapshot(self.latest_time, place),
             fixed: self.fixed.snapshot(self.fixed_time, place),
-            alive: self.now - self.last_block <= 600,
-            ethereum: (!self.without_ethereum.contains(&place.account)).then_some(self.now - ETHEREUM_LAG),
+            alive: match self.now {
+                now if now - self.last_block <= 600 => Some(true),
+                now if now - since > 600 => Some(false),
+                _ => None,
+            },
+            ethereum: (!self.without_ethereum.contains(&place.account)).then(|| EthereumView {
+                time: self.now - ETHEREUM_LAG,
+                gas_price: self.ethereum_price,
+                nonce: self.payers[&payer].nonce,
+                eth: self.payers[&payer].eth,
+            }),
             gas_price: self.gas_price,
             data_gas: 100_000,
             nonce: account.nonce,
@@ -426,4 +598,8 @@ impl EvmChain {
             allowance: account.allowance,
         }
     }
+}
+
+fn ethereum_raw(number: usize) -> Vec<u8> {
+    [&[1], &(number as u64).to_be_bytes()[..]].concat()
 }

@@ -7,7 +7,7 @@
 pub mod evm;
 pub mod ombre;
 
-use evm::{EvmChain, FACTORY, TOKEN};
+use evm::{EvmChain, FACTORY, Payer, TOKEN};
 use ombre::OmbreChain;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -93,6 +93,8 @@ impl World {
         };
         for (account, wallet) in [(BUYER, "buyer"), (SELLER, "seller")] {
             world.evm.fund(account, ONE_ETH, 10 * PRICE);
+            let eth = ONE_ETH / 10;
+            world.evm.payers.insert(payer(wallet), Payer { nonce: 0, eth });
             world.ombre.fund(wallet, 20 * OMB);
             world.ombre.fund(wallet, 20 * OMB);
         }
@@ -125,7 +127,7 @@ impl World {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Deed {
     Send(Vec<u8>),
-    SendThroughEthereum(Vec<u8>),
+    SendToEthereum(Vec<u8>),
     /// Send the OMB payment with this transaction ID.
     SendOmb(Word),
     Collect,
@@ -176,6 +178,13 @@ pub struct Node {
     pub wallet: String,
     pub account: EvmAddress,
     pub killer: Killer,
+    /// When the program was started.
+    pub since: Rc<Cell<u64>>,
+}
+
+/// The account with which the program of a wallet pays on Ethereum.
+pub fn payer(wallet: &str) -> EvmAddress {
+    if wallet == "buyer" { [0xe1; 20] } else { [0xe2; 20] }
 }
 
 fn number(raw: &[u8]) -> usize {
@@ -215,7 +224,8 @@ impl Node {
 impl Evm for Node {
     fn look(&mut self, place: &Place<'_>) -> Result<EvmView, NoAnswer> {
         assert_eq!(place.account, self.account);
-        self.evm(|evm| evm.view(place))
+        let (payer, since) = (payer(&self.wallet), self.since.get());
+        self.evm(|evm| evm.view(place, payer, since))
     }
 
     fn sign(&mut self, order: &Order<'_>) -> Result<Signed, NoAnswer> {
@@ -253,13 +263,25 @@ impl Evm for Node {
         self.evm(|evm| evm.send(number(raw)))
     }
 
-    fn send_through_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
-        assert!(
-            !self.world.borrow().evm.without_ethereum.contains(&self.account),
-            "there is no ETH for that"
-        );
-        self.killer.deed(Deed::SendThroughEthereum(raw.into()));
-        self.evm(|evm| evm.send_through_ethereum(number(raw)))
+    fn passage(&mut self, raw: &[u8], deposits: &[Word]) -> Result<Option<Passage>, NoAnswer> {
+        assert!(!self.world.borrow().evm.without_ethereum.contains(&self.account));
+        self.evm(|evm| evm.passage(number(raw), deposits))
+    }
+
+    fn sign_on_ethereum(&mut self, order: &EthereumOrder<'_>) -> Result<Signed, NoAnswer> {
+        let payer = payer(&self.wallet);
+        self.evm(|evm| {
+            let raw = evm.sign_on_ethereum(payer, order);
+            Signed {
+                hash: message_hash(&raw),
+                raw,
+            }
+        })
+    }
+
+    fn send_to_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
+        self.killer.deed(Deed::SendToEthereum(raw.into()));
+        self.evm(|evm| evm.send_to_ethereum(raw))
     }
 }
 
@@ -376,6 +398,7 @@ impl Program {
             wallet: wallet.into(),
             account,
             killer: Killer::default(),
+            since: Rc::new(Cell::new(START)),
         };
         let journal = Journal::in_memory().unwrap();
         let engine = Engine::open(journal, PROFILE, limits(), START).unwrap();
@@ -418,7 +441,7 @@ impl Program {
         let records = || (1..).map_while(|number| engine.swap(SwapId(number)));
         for deed in self.node.killer.deeds.borrow().iter() {
             let saved = match deed {
-                Deed::Send(raw) | Deed::SendThroughEthereum(raw) => records()
+                Deed::Send(raw) | Deed::SendToEthereum(raw) => records()
                     .flat_map(|record| record.transactions())
                     .any(|tx| tx.raw == *raw),
                 Deed::SendOmb(txid) => records().any(|record| record.omb_payment() == Some(*txid)),
@@ -427,6 +450,7 @@ impl Program {
             assert!(saved, "done before it was saved: {deed:?}");
         }
         self.engine = Some(engine);
+        self.node.since.set(self.node.world.borrow().time);
     }
 
     /// Lets the program do everything that it can do now. If it is killed, it starts again at the next call.

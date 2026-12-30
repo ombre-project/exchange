@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Brings swaps to their end, one small step after the other.
 
-use crate::chain::{Call, Chains, EscrowState, EvmView, NoAnswer, Order, Place, Sending, Snapshot, Watch};
+use crate::chain::{
+    Call, Chains, EscrowState, EthereumOrder, EthereumView, EvmView, NoAnswer, Order, Place, Sending, Signed,
+    Snapshot, Watch,
+};
 use crate::decide::{self, Arrival, Deadlines, Next, OmbView, View, Waiting, turn};
 use crate::journal::{Journal, JournalError, Line};
 use crate::profile::{ChainProfile, ETH, Limits};
-use crate::record::{Agreed, Entry, Outcome, Record, Start, SwapId, WrongEntry};
+use crate::record::{Agreed, Entry, Outcome, Record, SignedCall, Start, SwapId, WrongEntry};
 use core::fmt;
 use std::collections::BTreeMap;
-use swap_keys::Network;
+use swap_keys::{EvmAddress, Network, Word};
 
+/// A transaction that works is in a block after this time.
+const MINUTE: u64 = 60;
 /// The longest time between two tries of a transaction that has no effect.
 const LONGEST_PAUSE: u64 = 2 * 3600;
 
@@ -171,13 +176,14 @@ impl Engine {
         let view = self.look(record, chains)?;
 
         // An OMB payment that may be out must get into a block, whatever else happens. Only then is it certain where
-        // these OMB are.
+        // these OMB are. If it had all its confirmations and Ombre has undone even that, the swap goes on as before.
         let missing = view.omb.is_some_and(|omb| omb.arrival == Arrival::Missing);
         if let Some(payment) = &record.payment
             && record.payment_out
             && !record.payment_impossible
             && missing
             && chains.ombre.send_payment(payment) == Ok(Sending::Impossible)
+            && !record.delivered
         {
             self.save(id, chains.clock, Entry::PaymentImpossible)?;
             return Ok(Step::Moved);
@@ -227,6 +233,19 @@ impl Engine {
         self.save(id, clock, Entry::Finished(Outcome::NothingPaid))
     }
 
+    /// Lets a payment that failed go to another address, because this side's own account cannot receive it. Without
+    /// that, the engine tries the own account again and again. It can be changed until the payment has arrived.
+    pub fn pay_out_to(&mut self, id: SwapId, to: EvmAddress, clock: u64) -> Result<(), EngineError> {
+        self.check()?;
+        self.save(id, clock, Entry::Recipient(to))
+    }
+
+    /// Whether an unfinished swap uses this account. When it is over, the next swap can use the account, and the ETH
+    /// that is left for fees there.
+    pub fn uses(&self, account: &EvmAddress) -> bool {
+        self.records().any(|record| record.account() == *account)
+    }
+
     /// Begins a swap. A seller knows the other side's keys at once, a buyer does not.
     pub(crate) fn begin(
         &mut self,
@@ -252,7 +271,9 @@ impl Engine {
         Ok(id)
     }
 
-    /// Changes what is known about a swap, on the disk and then in memory.
+    /// Adds an entry to a swap. First the record in memory takes it over, because that is where an entry that does not
+    /// fit is refused, and then it goes to the disk. If the disk fails, nothing works any more until the next start. So
+    /// nobody ever acts on an entry that is not on the disk.
     pub(crate) fn save(&mut self, id: SwapId, clock: u64, entry: Entry) -> Result<(), EngineError> {
         self.check()?;
         let line = line(id, clock, entry.encode());
@@ -284,6 +305,7 @@ impl Engine {
         };
         view.omb = look_at_omb(record, agreed, chains);
         let place = Place {
+            clock: chains.clock,
             account: record.account(),
             asset: agreed.terms.asset,
             factory: record.start.deal.factory,
@@ -325,48 +347,52 @@ impl Engine {
         chains: &mut Chains<'_>,
     ) -> Result<Step, EngineError> {
         let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
-        let same = || record.signed.iter().filter(|signed| signed.call == call);
-        let open = || same().filter(|signed| signed.nonce == evm.nonce);
+        let patience = self.profile.stuck_after;
+        let (signed, waited) = match attempt(record, call, evm.nonce, evm.gas_price, chains.clock, patience) {
+            Attempt::Repeat(signed, waited) => (signed.clone(), waited),
+            Attempt::Pause => return Ok(Step::Waiting(Waiting::NextTry(call))),
+            Attempt::Sign => return self.sign(id, call, evm, chains),
+        };
 
-        if let Some(signed) = open().rfind(|signed| signed.max_fee >= evm.gas_price) {
-            let patience = self.profile.stuck_after;
-            let first = open().map(|signed| signed.at).min().unwrap_or(signed.at);
-            let waited = chains.clock.saturating_sub(first);
-            // Shortly before the last moment, one try has to be enough.
-            let hurry = through_ethereum.is_some_and(|until| {
-                waited > 0 && evm.real_time(chains.clock) > until.saturating_sub(patience)
-            });
-            let stuck = !evm.alive || waited >= patience || hurry;
-            // One way may work while the other one does not.
-            let first_way = if directly {
-                chains.evm.send(&signed.raw)
-            } else {
-                Ok(())
-            };
-            let second_way = if through_ethereum.is_some() && stuck {
-                chains.evm.send_through_ethereum(&signed.raw)
-            } else {
-                Ok(())
-            };
-            return Ok(match first_way.and(second_way) {
-                Ok(()) => Step::Waiting(Waiting::Transaction(call)),
-                Err(error) => Step::NoAnswer(error),
-            });
-        }
-
-        // Earlier ones were in a block and had no effect. The pauses get longer, so that this does not use up the ETH.
-        let failed = same().filter(|signed| signed.nonce < evm.nonce);
-        if let Some(last) = failed.clone().map(|signed| signed.at).max() {
-            let doublings = u32::try_from(failed.count().saturating_sub(1)).unwrap_or(u32::MAX);
-            let pause = 2u64
-                .checked_pow(doublings)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(self.profile.stuck_after);
-            if chains.clock.saturating_sub(last) < pause.min(LONGEST_PAUSE) {
-                return Ok(Step::Waiting(Waiting::NextTry(call)));
+        // One way may work while the other one does not.
+        let sent = if directly {
+            chains.evm.send(&signed.raw)
+        } else {
+            Ok(())
+        };
+        if let (Some(safe), Some(ethereum)) = (through_ethereum, &evm.ethereum) {
+            // Shortly before the last safe moment, there is no time to be patient.
+            let time_left = safe.checked_sub(evm.real_time(chains.clock));
+            let hurry = waited >= MINUTE && time_left.is_some_and(|left| left < patience);
+            if evm.alive == Some(false) || waited >= patience || hurry {
+                // What is in the inbox already gets out of it first.
+                let same = |other: &&SignedCall| (other.call, other.nonce) == (signed.call, signed.nonce);
+                let mut same = record.signed.iter().filter(same);
+                let in_inbox = same.find(|other| {
+                    other.max_fee >= evm.gas_price && record.has_signed(Call::Deposit(other.hash))
+                });
+                let carried = in_inbox.cloned().unwrap_or(signed);
+                let step = self.send_through_ethereum(id, &carried, ethereum, chains)?;
+                if step != Step::Waiting(Waiting::Transaction(call)) {
+                    return Ok(step);
+                }
             }
         }
+        Ok(match sent {
+            Ok(()) => Step::Waiting(Waiting::Transaction(call)),
+            Err(error) => Step::NoAnswer(error),
+        })
+    }
 
+    /// Signs a transaction for the chain of the swap and saves it. The next step sends it.
+    fn sign(
+        &mut self,
+        id: SwapId,
+        call: Call,
+        evm: &EvmView,
+        chains: &mut Chains<'_>,
+    ) -> Result<Step, EngineError> {
+        let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
         let Some(agreed) = &record.agreed else {
             return Err(EngineError::Contradiction("a call without keys"));
         };
@@ -376,11 +402,12 @@ impl Engine {
         } else {
             0
         };
+        let margin = match call {
+            Call::Approve(_) | Call::Open => self.profile.fee_margin,
+            _ => self.profile.urgent_margin,
+        };
         let affordable = evm.eth.saturating_sub(payment) / u128::from(gas_limit.max(1));
-        let max_fee = evm
-            .gas_price
-            .saturating_mul(self.profile.fee_margin.into())
-            .min(affordable);
+        let max_fee = evm.gas_price.saturating_mul(margin.into()).min(affordable);
         if max_fee < evm.gas_price {
             return Ok(Step::Waiting(Waiting::Fees));
         }
@@ -400,25 +427,142 @@ impl Engine {
             gas_limit,
             max_fee,
         };
-        match chains.evm.sign(&order) {
-            Ok(signed) => {
-                let (nonce, hash, raw) = (evm.nonce, signed.hash, signed.raw);
-                self.save(
-                    id,
-                    chains.clock,
-                    Entry::Signed {
-                        call,
-                        nonce,
-                        max_fee,
-                        hash,
-                        raw,
-                    },
-                )?;
+        let signed = chains.evm.sign(&order);
+        self.save_signed(id, call, evm.nonce, max_fee, signed, chains.clock)
+    }
+
+    /// Brings a signed transaction into the chain through Ethereum: into the inbox there, and out of it by force if
+    /// the chain leaves it there for too long. What was sent for that is in the journal, so it is paid only once.
+    fn send_through_ethereum(
+        &mut self,
+        id: SwapId,
+        carried: &SignedCall,
+        ethereum: &EthereumView,
+        chains: &mut Chains<'_>,
+    ) -> Result<Step, EngineError> {
+        let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
+        let deposit = Call::Deposit(carried.hash);
+        let deposits: Vec<Word> = record
+            .signed
+            .iter()
+            .filter(|s| s.call == deposit)
+            .map(|s| s.hash)
+            .collect();
+        let passage = match chains.evm.passage(&carried.raw, &deposits) {
+            Ok(Some(passage)) => passage,
+            Ok(None) => return Ok(Step::Waiting(Waiting::Transaction(carried.call))),
+            Err(error) => return Ok(Step::NoAnswer(error)),
+        };
+        let call = if passage.force {
+            Call::Force(carried.hash)
+        } else {
+            deposit
+        };
+        let (nonce, price, patience) = (ethereum.nonce, ethereum.gas_price, self.profile.stuck_after);
+        match attempt(record, call, nonce, price, chains.clock, patience) {
+            Attempt::Repeat(signed, _) => {
+                return Ok(match chains.evm.send_to_ethereum(&signed.raw) {
+                    Ok(()) => Step::Waiting(Waiting::Transaction(carried.call)),
+                    Err(error) => Step::NoAnswer(error),
+                });
+            }
+            Attempt::Pause => return Ok(Step::Waiting(Waiting::NextTry(call))),
+            Attempt::Sign => {}
+        }
+
+        // All swaps share the account on Ethereum. Another one with the same number would replace this one, so each one
+        // gets some time. After that, the new one must offer an eighth more.
+        let same_number = self.swaps.values().flat_map(|record| &record.signed);
+        let same_number = same_number.filter(|other| other.call.is_on_ethereum() && other.nonce == nonce);
+        let last = same_number.clone().map(|other| other.at).max();
+        if last.is_some_and(|last| chains.clock.saturating_sub(last) < patience)
+            && !same_number.clone().any(|other| other.call == call)
+        {
+            return Ok(Step::Waiting(Waiting::Transaction(call)));
+        }
+        let least =
+            same_number.map(|other| other.max_fee.saturating_add(other.max_fee / 8).saturating_add(1));
+        let least = least.max().unwrap_or(0).max(price);
+        let gas_limit = self.profile.gas_limit(call, 0);
+        let affordable = ethereum.eth / u128::from(gas_limit.max(1));
+        let wanted = price.saturating_mul(self.profile.fee_margin.into()).max(least);
+        let max_fee = wanted.min(affordable);
+        if max_fee < least {
+            return Ok(Step::Waiting(Waiting::EthereumFees));
+        }
+        let order = EthereumOrder {
+            passage: &passage,
+            nonce,
+            gas_limit,
+            max_fee,
+        };
+        let signed = chains.evm.sign_on_ethereum(&order);
+        self.save_signed(id, call, nonce, max_fee, signed, chains.clock)
+    }
+
+    fn save_signed(
+        &mut self,
+        id: SwapId,
+        call: Call,
+        nonce: u64,
+        max_fee: u128,
+        signed: Result<Signed, NoAnswer>,
+        clock: u64,
+    ) -> Result<Step, EngineError> {
+        match signed {
+            Ok(Signed { hash, raw }) => {
+                let entry = Entry::Signed {
+                    call,
+                    nonce,
+                    max_fee,
+                    hash,
+                    raw,
+                };
+                self.save(id, clock, entry)?;
                 Ok(Step::Moved)
             }
             Err(error) => Ok(Step::NoAnswer(error)),
         }
     }
+}
+
+/// What to do about a transaction that is needed now.
+enum Attempt<'a> {
+    /// Send this one again. The first one with this number was signed so many seconds ago.
+    Repeat(&'a SignedCall, u64),
+    /// The last one was in a block and had no effect. Wait before the next one.
+    Pause,
+    /// Sign a new one with the next number of the account.
+    Sign,
+}
+
+fn attempt(
+    record: &Record,
+    call: Call,
+    nonce: u64,
+    gas_price: u128,
+    clock: u64,
+    patience: u64,
+) -> Attempt<'_> {
+    let same = || record.signed.iter().filter(|signed| signed.call == call);
+    let open = || same().filter(|signed| signed.nonce == nonce);
+    if let Some(signed) = open().rfind(|signed| signed.max_fee >= gas_price) {
+        let first = open().map(|signed| signed.at).min().unwrap_or(signed.at);
+        return Attempt::Repeat(signed, clock.saturating_sub(first));
+    }
+    // Earlier ones were in a block and had no effect. The pauses get longer, so that this does not use up the ETH.
+    let failed = same().filter(|signed| signed.nonce < nonce);
+    if let Some(last) = failed.clone().map(|signed| signed.at).max() {
+        let doublings = u32::try_from(failed.count().saturating_sub(1)).unwrap_or(u32::MAX);
+        let pause = 2u64
+            .checked_pow(doublings)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(patience);
+        if clock.saturating_sub(last) < pause.min(LONGEST_PAUSE) {
+            return Attempt::Pause;
+        }
+    }
+    Attempt::Sign
 }
 
 fn line(swap: SwapId, time: u64, (kind, content): (&str, Vec<u8>)) -> Line {
@@ -597,6 +741,9 @@ mod tests {
             Call::Open,
             Call::Refund,
             Call::Payout,
+            Call::PayoutTo([5; 20]),
+            Call::Deposit([9; 32]),
+            Call::Force([9; 32]),
         ];
         let signed = calls.map(|call| Entry::Signed {
             call,
@@ -605,13 +752,14 @@ mod tests {
             hash: [9; 32],
             raw: vec![1, 2, 3],
         });
+        let recipient = [Entry::Recipient([4; 20]), Entry::Recipient([5; 20])];
         let mut engine = open(Journal::in_memory().unwrap());
         let keys = Entry::Agreed {
             public: other.public(),
             view: ViewShare::generate().unwrap(),
         };
         let id = engine.begin(1, own, Some(keys)).unwrap();
-        for entry in signed.into_iter().chain([
+        for entry in recipient.into_iter().chain(signed).chain([
             Entry::Opened { at: 77 },
             Entry::Revealed(SpendShare::from_bytes(&other.to_bytes()).unwrap()),
             Entry::Collected { txid: [8; 32] },
@@ -638,6 +786,7 @@ mod tests {
         assert_eq!((record.start.from_height, record.start.open_by), (7, 100));
         assert_eq!(record.start.times, *PROFILE.times(20).unwrap());
         assert_eq!((record.opened_at, record.collected), (Some(77), Some([8; 32])));
+        assert_eq!(record.recipient, Some([5; 20]), "the last one counts");
         assert_eq!(
             (record.revealed.is_some(), record.outcome()),
             (true, Some(Outcome::Swapped))
@@ -728,6 +877,23 @@ mod tests {
                 with(Role::Buyer, vec![agreed(), signed(Call::Refund)]),
                 signed(Call::Ready),
             ),
+            // Only an own transaction goes into the inbox on Ethereum, and only what is in there can be forced out.
+            (with(Role::Buyer, vec![agreed()]), signed(Call::Deposit([0; 32]))),
+            (
+                with(Role::Buyer, vec![agreed(), signed(Call::Ready)]),
+                signed(Call::Deposit([1; 32])),
+            ),
+            (
+                with(Role::Buyer, vec![agreed(), signed(Call::Ready)]),
+                signed(Call::Force([0; 32])),
+            ),
+            // A payment goes only to the address that the user has named last.
+            (with(Role::Buyer, vec![agreed()]), signed(Call::PayoutTo([5; 20]))),
+            (
+                with(Role::Buyer, vec![agreed(), Entry::Recipient([4; 20])]),
+                signed(Call::PayoutTo([5; 20])),
+            ),
+            (with(Role::Buyer, vec![agreed()]), Entry::Recipient([0; 20])),
             (
                 with(Role::Buyer, vec![agreed(), opened()]),
                 Entry::Revealed(SpendShare::generate().unwrap()),
@@ -758,6 +924,18 @@ mod tests {
         for (number, (mut record, entry)) in cases.into_iter().enumerate() {
             assert!(record.apply(2, entry).is_err(), "case {number}");
         }
+        // What is on Ethereum is no transaction for the inbox.
+        let mut record = with(Role::Buyer, vec![agreed(), signed(Call::Ready)]);
+        let deposit = Entry::Signed {
+            call: Call::Deposit([0; 32]),
+            nonce: 0,
+            max_fee: 1,
+            hash: [1; 32],
+            raw: Vec::new(),
+        };
+        record.apply(2, deposit).unwrap();
+        assert!(record.apply(3, signed(Call::Deposit([1; 32]))).is_err());
+        record.apply(3, signed(Call::Force([0; 32]))).unwrap();
         // When the OMB have been collected, the swap is over on the EVM chain.
         let (own, other) = (start(), SpendShare::generate().unwrap());
         let mut record = Record::new(own).unwrap();

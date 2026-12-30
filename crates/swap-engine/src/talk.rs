@@ -471,11 +471,12 @@ impl Engine {
             ));
         }
         // Then no other swap can get in the way with a transaction from the same account.
-        if self.records().any(|record| record.account() == account) {
+        if self.uses(&account) {
             return Err(Refusal::NotAllowed("another swap uses this account"));
         }
 
         let place = Place {
+            clock: chains.clock,
             account,
             asset: trade.asset,
             factory,
@@ -486,7 +487,7 @@ impl Engine {
             return Err(EngineError::Contradiction("the node belongs to another chain").into());
         }
         let difference = chains.clock.abs_diff(evm.latest.time);
-        if !evm.alive || difference > self.profile.clock_tolerance {
+        if evm.alive != Some(true) || difference > self.profile.clock_tolerance {
             return Err(Refusal::NotPrepared(Waiting::Clock));
         }
         let approvals = role == Role::Buyer && trade.asset != ETH;

@@ -141,6 +141,55 @@ fn the_payments_are_those_of_section_10() {
     assert_eq!((profile.network, profile.factory), (Network::Mainnet, None));
 }
 
+/// A number with a comma in front of every three digits.
+fn with_commas(number: u64) -> String {
+    let digits = number.to_string();
+    let parts: Vec<&str> = digits
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|part| str::from_utf8(part).unwrap())
+        .collect();
+    parts.join(",")
+}
+
+#[test]
+fn the_way_through_ethereum_is_that_of_sections_9_and_10() {
+    let profile = ChainProfile::ARBITRUM_ONE;
+    let inbox = profile.inbox.unwrap();
+    let rows = table("| Contract | Address on Ethereum | What the program needs it for |");
+    let expected = [
+        ("Delayed Inbox", inbox.inbox),
+        ("Bridge", inbox.bridge),
+        ("Sequencer Inbox", inbox.sequencer_inbox),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (name, address)) in rows.iter().zip(expected) {
+        assert_eq!(
+            (row[0], from_hex(row[1].trim_matches('`'))),
+            (name, address.to_vec())
+        );
+    }
+    let document = DOCUMENT.split_whitespace().collect::<Vec<_>>().join(" ");
+    let gas = profile.gas.deposit + profile.gas.force;
+    assert_eq!(profile.fee_margin, 5);
+    for text in [
+        format!("from Ethereum (chain ID {})", inbox.ethereum),
+        format!("in no block after {} minutes", profile.stuck_after / 60),
+        format!(
+            "both gas limits, {} gas together, at twice the current price",
+            with_commas(gas)
+        ),
+        format!(
+            "allow {} times the current price",
+            with_commas(profile.urgent_margin.into())
+        ),
+        "their full gas limits at five times the current price".into(),
+    ] {
+        assert!(document.contains(&text), "{text}");
+    }
+}
+
 #[test]
 fn whose_turn_it_is_fits_the_vectors() {
     for line in vectors("turn", 84) {

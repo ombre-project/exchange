@@ -6,14 +6,16 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # A second implementation of what crates/swap-keys does, written from docs/protocol.md in plain Python: curve points,
-# hashes, deals, proofs and addresses, and of the messages of crates/swap-engine. It shares no code with the Rust
-# libraries. It is slow, and it does not protect secrets, so it is only for tests.
+# hashes, deals, proofs and addresses, of the messages of crates/swap-engine, and of the transactions that
+# crates/swap-nodes signs. It shares no code with the Rust libraries. It is slow, and it does not protect secrets, so it
+# is only for tests.
 #
 # Three implementations check the same file, tests/vectors.txt:
 #   - this script computes the values in the file again and compares them;
-#   - crates/swap-keys/tests/vectors.rs and crates/swap-engine/tests/document.rs do the same with the Rust libraries;
+#   - crates/swap-keys/tests/vectors.rs, crates/swap-engine/tests/document.rs and
+#     crates/swap-nodes/tests/transactions.rs do the same with the Rust libraries;
 #   - the tests in contracts/test do it with the escrow contract, as far as the contract needs them.
-# The script also checks the token addresses in docs/protocol.md, whose capital letters are a checksum (EIP-55).
+# The script also checks the addresses in docs/protocol.md, whose capital letters are a checksum (EIP-55).
 #
 # Run from the repository folder:
 #   python3.15 tests/reference.py             checks tests/vectors.txt and docs/protocol.md, in a few seconds. It leaves
@@ -24,7 +26,7 @@ import sys
 
 if sys.version_info < (3, 15):
     sys.exit(f"reference.py needs Python 3.15 or newer; this is Python {sys.version.split()[0]}.")
-import re, struct
+import hashlib, hmac, re, struct
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -223,6 +225,93 @@ def talk(deal: dict[str, str], secrets: dict[str, int], reserve: tuple[str, str]
     say(keys("seller", "b", "w", "seller nonce") + long(joint) + long(reserve[0]) + long(reserve[1]))
     return messages
 
+# ------------------------------------------------------------------ Transactions (EIP-1559), signed with secp256k1
+Q = 2**256 - 2**32 - 977
+N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+def times_g(n: int) -> tuple[int, int]:
+    """n times the point G of the curve y^2 = x^3 + 7"""
+    result, point = None, G
+    while n:
+        if n & 1:
+            if result is None:
+                result = point
+            else:
+                slope = (point[1] - result[1]) * pow(point[0] - result[0], -1, Q)
+                x = (slope * slope - result[0] - point[0]) % Q
+                result = x, (slope * (result[0] - x) - result[1]) % Q
+        slope = 3 * point[0]**2 * pow(2 * point[1], -1, Q)
+        x = (slope * slope - 2 * point[0]) % Q
+        point, n = (x, (slope * (point[0] - x) - point[1]) % Q), n >> 1
+    return result
+
+def account(key: int) -> bytes:
+    """The address of an account on every EVM chain"""
+    x, y = times_g(key)
+    return keccak256(word(x) + word(y))[12:]
+
+def ecdsa(key: int, digest: bytes) -> tuple[int, int, int]:
+    """A signature with the nonce of RFC 6979, and with the smaller one of both values for s"""
+    def mac(key: bytes, data: bytes) -> bytes:
+        return hmac.digest(key, data, hashlib.sha256)
+    seed = word(key) + word(int.from_bytes(digest, "big") % N)
+    k, v = bytes(32), b"\1" * 32
+    for step in (b"\0", b"\1"):
+        k = mac(k, v + step + seed)
+        v = mac(k, v)
+    nonce = int.from_bytes(mac(k, v), "big")
+    assert 0 < nonce < N   # RFC 6979 would try again, but that never happens
+    x, y = times_g(nonce)
+    r, s = x % N, (int.from_bytes(digest, "big") + x * key) * pow(nonce, -1, N) % N
+    return (r, N - s, y % 2 ^ 1) if s > N // 2 else (r, s, y % 2)
+
+def rlp(item: int | bytes | list) -> bytes:
+    if isinstance(item, int):
+        item = item.to_bytes((item.bit_length() + 7) // 8, "big")
+    if isinstance(item, bytes) and len(item) == 1 and item[0] < 0x80:
+        return item
+    kind, body = (0x80, item) if isinstance(item, bytes) else (0xC0, b"".join(map(rlp, item)))
+    if len(body) < 56:
+        return bytes([kind + len(body)]) + body
+    length = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+    return bytes([kind + 55 + len(length)]) + length + body
+
+def transaction(key: int, chain_id: int, nonce: int, tip: int, fee: int, gas: int, to: bytes, value: int,
+                data: bytes) -> bytes:
+    fields = [chain_id, nonce, tip, fee, gas, to, value, data, []]
+    r, s, parity = ecdsa(key, keccak256(b"\2" + rlp(fields)))
+    return b"\2" + rlp([*fields, parity, r, s])
+
+TERMS = "(address,address,address,uint256,bytes32,bytes32,uint32,uint32,bytes32)"
+
+def call(name: str, deal: dict[str, str], terms: bytes, secrets: tuple[int, int]) -> tuple[bytes, int, bytes]:
+    """One transaction of a swap: the contract that it calls, the ETH that it sends along, and the data of the call"""
+    def data(function: str, *parameters: bytes) -> bytes:
+        return keccak256(function.encode())[:4] + b"".join(parameters)
+    name, *details = name.split(":")
+    factory, asset = bytes.fromhex(deal["factory"]), bytes.fromhex(deal["asset"])
+    escrow, amount = escrow_address(factory, terms), int(deal["asset_amount"])
+    match name:
+        case "approve":
+            return asset, 0, data("approve(address,uint256)", bytes(12) + factory, word(int(details[0])))
+        case "open":
+            return factory, 0 if any(asset) else amount, data(f"open({TERMS},uint256,uint256)", terms,
+                                                              *(word(int(time)) for time in details))
+        case "claim" | "refund":
+            return escrow, 0, data(f"{name}({TERMS},uint256)", terms, word(secrets[name == "claim"]))
+        case "payoutTo":
+            return escrow, 0, data(f"payoutTo({TERMS},address)", terms, bytes(12) + bytes.fromhex(details[0]))
+        case _:
+            return escrow, 0, data(f"{name}({TERMS})", terms)
+
+def through_ethereum(raw: bytes) -> bytes:
+    """The call that puts a signed transaction for Arbitrum into the inbox on Ethereum"""
+    message = b"\4" + raw
+    return (keccak256(b"sendL2Message(bytes)")[:4] + word(32) + word(len(message)) + message
+            + bytes(-len(message) % 32))
+
 # ------------------------------------------------------------------ Addresses
 DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 DIGITS_FOR_BYTES = (0, 2, 3, 5, 6, 7, 9, 10, 11)
@@ -245,7 +334,7 @@ def address(network: str, spend_key: bytes, view_key: bytes) -> str:
 # ------------------------------------------------------------------ The vectors
 HEADER = """\
 # Test vectors for Ombre Exchange. tests/reference.py wrote this file and checks it. The Rust libraries and the escrow
-# contract check it, too (crates/swap-keys/tests/vectors.rs, crates/swap-engine/tests/document.rs, contracts/test).
+# contract check it, too (the tests in crates/swap-keys, crates/swap-engine, crates/swap-nodes and contracts/test).
 # Every secret in it is public: never use one for real money.
 #
 # One vector per line, fields separated by spaces. Points, proofs and wallet keys are in Ombre's little-endian bytes;
@@ -265,6 +354,10 @@ HEADER = """\
 #          factory> <address of the escrow>
 #   turn <state> <seconds after the opening> <T1> <T2> <whose turn it is>
 #   message <number> <bytes>: the talk for the deal `eth`, in which the buyer takes the seller's offer
+#   transaction <deal name> <call> <secret key of the account> <its address> <nonce> <highest fee> <gas limit>
+#               <hash> <bytes>: for the escrow of this deal. A call can have details: approve:<amount>,
+#               open:<first time>:<last time>, payoutTo:<address>. `inbox:<address>` puts the transaction of the line
+#               before into this inbox on Ethereum, and offers a tip of a twentieth of the highest fee.
 #
 # A chain is one hash over the commitments of many secrets. It starts as 0, and each commitment c turns the chain h
 # into Keccak-256(h, c).
@@ -426,6 +519,24 @@ def vector_lines(long_series: list[str]) -> list[str]:
     reserve = OMBRE_WALLETS[0][2], "ReserveProofV2" + base58(keccak256(b"no real proof") * 8)
     for number, message in enumerate(talk(deals["eth"], secrets, reserve, 1_800_001_800), 1):
         lines.append(f"message {number} {message.hex()}")
+
+    calls = (f"approve:{2**128 - 1}", "open:1800000000:1800001800", "ready", "claim", "refund", "payout",
+             f"payoutTo:{evm('somebody else')}", f"inbox:{evm('inbox')}")
+    for i, name in ((0, "eth"), (1, "usdc"), (4, "largest")):
+        deal, raw = deals[name], b""
+        pair = sample("escrow buyer", i), sample("escrow seller", i)
+        terms = escrow_terms(deal, public_key(pair[0]), public_key(pair[1]))
+        for step, what in enumerate(calls):
+            key = 1 if step == 0 else sample(f"account {name}", step)
+            nonce, fee, gas = ((step, 10**9 + step, 2_000_000), (127 + step, 20_000_000, 55 + step),
+                               (2**64 - 1 - step, 2**128 - 1, 2**64 - 1))[(0, 1, 4).index(i)]
+            if what.startswith("inbox"):
+                raw = transaction(key, 1, nonce, fee // 20, fee, gas, bytes.fromhex(evm("inbox")), 0,
+                                  through_ethereum(raw))
+            else:
+                raw = transaction(key, int(deal["chain_id"]), nonce, 0, fee, gas, *call(what, deal, terms, pair))
+            lines.append(f"transaction {name} {what} {word(key).hex()} {account(key).hex()} {nonce} {fee} {gas} "
+                         f"{keccak256(raw).hex()} {raw.hex()}")
     return lines
 
 # ------------------------------------------------------------------ The checks
@@ -443,6 +554,11 @@ def check_self() -> int:
         (created2(bytes(20), bytes(32), b"\0").hex(), "4d1a2e2bb4f88f0250f26ffff098b0b30b26bf38"),
         (created(bytes.fromhex("6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0")).hex(),
          "343c43a37d37dff08ae8c4a11544c718abb4fcf8"),
+        # The account with the secret key 1, and a well-known signature with the nonce of RFC 6979
+        (account(1).hex(), "7e5f4552091a69125d5dfcb7b8c2659029395bdf"),
+        ("%064x%064x" % ecdsa(1, hashlib.sha256(b"Satoshi Nakamoto").digest())[:2],
+         "934b1ea10a4b3c1757e2b0c017d0b6143ce3c9a7e6a4a49860d7a6ab210ee3d8"
+         "2442ce9d2b916064108014783e923ec36b49743e2ffa1c4496f01a512aafd9e5"),
     )
     for got, expected in known:
         if got != expected:
@@ -483,7 +599,7 @@ def check_vectors(everything: bool) -> int:
             sys.exit(f"tests/vectors.txt has a line that breaks its own rule: {kind} {' '.join(fields)}")
     return len(lines)
 
-def check_token_addresses() -> int:
+def check_addresses() -> int:
     """The capital letters of an EVM address are a checksum, so a mistyped address shows up here."""
     found = re.findall(r"0x[0-9a-fA-F]{40}\b", PROTOCOL.read_text())
     for text in found:
@@ -492,7 +608,7 @@ def check_token_addresses() -> int:
         if text[2:] != "".join(c.upper() if int(d, 16) >= 8 else c for c, d in zip(lower, digest)):
             sys.exit(f"docs/protocol.md: {text} has a wrong checksum")
     if not found:
-        sys.exit("docs/protocol.md lists no token address")
+        sys.exit("docs/protocol.md lists no address")
     return len(found)
 
 if __name__ == "__main__":
@@ -504,6 +620,6 @@ if __name__ == "__main__":
         sys.exit("usage: python3.15 tests/reference.py [--all | --write]")
     else:
         counts = {"known values": check_self(), "vectors": check_vectors(sys.argv[1:] == ["--all"]),
-                  "token addresses": check_token_addresses()}
+                  "addresses": check_addresses()}
         print(", ".join(f"{count} {name}" for name, count in counts.items()))
         print(f"PASS {sum(counts.values())} checks")

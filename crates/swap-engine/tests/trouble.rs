@@ -5,9 +5,10 @@ mod sim;
 use sim::evm::TOKEN;
 use sim::*;
 use swap_engine::*;
-use swap_keys::Role;
+use swap_keys::{EvmAddress, Role, Word};
 
 const MINUTE: u64 = 60;
+const GWEI: u128 = 1_000_000_000;
 
 fn minutes(from: u64, to: u64) -> std::ops::Range<u64> {
     from * MINUTE..to * MINUTE
@@ -151,7 +152,7 @@ fn the_way_through_ethereum_begins_in_time() {
                 change(&mut pair.world.borrow_mut());
             }
             let deeds = pair.buyer.node.killer.deeds.borrow();
-            let through_ethereum = |deed: &Deed| matches!(deed, Deed::SendThroughEthereum(_));
+            let through_ethereum = |deed: &Deed| matches!(deed, Deed::SendToEthereum(_));
             if first.is_none() && deeds.iter().any(through_ethereum) {
                 first = Some(age / MINUTE - 1); // it was at the moment before this one
             }
@@ -210,23 +211,191 @@ fn the_sequencer_ignores_the_seller() {
 
 #[test]
 fn without_eth_on_ethereum_nobody_gives_away_a_secret() {
-    // The same as before, but the seller cannot force anything in. The claim must not go out then, because the
-    // sequencer would keep it and let the buyer take everything.
-    let mut duel = Duel::new(Role::Buyer, ETH);
-    duel.run(0, 60 * HOUR, |age, world, buyer| {
-        world.evm.without_ethereum.insert(SELLER);
-        if age == MINUTE {
-            buyer.open(world);
+    // The same as before, but the seller cannot force anything in: there is no such way, or too little ETH for it. The
+    // claim must not go out then, because the sequencer would keep it and let the buyer take everything.
+    for too_poor in [false, true] {
+        let mut duel = Duel::new(Role::Buyer, ETH);
+        duel.run(0, 60 * HOUR, |age, world, buyer| {
+            if too_poor {
+                world.evm.payers.get_mut(&payer("seller")).unwrap().eth = 3_200_000 * GWEI - 1;
+            } else {
+                world.evm.without_ethereum.insert(SELLER);
+            }
+            if age == MINUTE {
+                buyer.open(world);
+            }
+            world.evm.stopped = (29 * HOUR..56 * HOUR).contains(&age);
+            if age >= 56 * HOUR && buyer.state(world) == EscrowState::Open {
+                buyer.call(world, Call::Refund);
+            }
+            buyer.steal(world);
+            true
+        });
+        assert_eq!(duel.outcome(), Some(Outcome::Returned));
+        assert_eq!(duel.change(), (0, 0));
+    }
+}
+
+/// A buyer whom the sequencer ignores after the opening, and a seller who never pays. The refund must get in before T1.
+fn ignored_refund(mut each: impl FnMut(u64, &mut World)) -> Duel {
+    let mut duel = Duel::new(Role::Seller, ETH);
+    duel.run(0, 40 * HOUR, |age, world, seller| {
+        if age >= 10 * MINUTE {
+            world.evm.ignored.insert(BUYER);
         }
-        world.evm.stopped = (29 * HOUR..56 * HOUR).contains(&age);
-        if age >= 56 * HOUR && buyer.state(world) == EscrowState::Open {
-            buyer.call(world, Call::Refund);
+        if seller.state(world) == EscrowState::Open {
+            seller.call(world, Call::Claim); // works only from T1 on
         }
-        buyer.steal(world);
+        each(age, world);
         true
     });
     assert_eq!(duel.outcome(), Some(Outcome::Returned));
     assert_eq!(duel.change(), (0, 0));
+    duel
+}
+
+/// The transactions of a kind that the honest program has signed: when, the number of the account, and the highest fee.
+fn made(duel: &Duel, kind: &str) -> Vec<(u64, u64, u128)> {
+    let record = duel.honest.engine.as_ref().unwrap().swap(duel.id).unwrap();
+    let txs = record
+        .transactions()
+        .iter()
+        .filter(|tx| tx.call.to_string() == kind);
+    txs.map(|tx| ((tx.at - START) / MINUTE, tx.nonce, tx.max_fee))
+        .collect()
+}
+
+#[test]
+fn the_way_through_ethereum_is_paid_once() {
+    // Ten minutes after the refund, the program puts it into the inbox, and after a day it forces the chain to take it.
+    let duel = ignored_refund(|_, _| {});
+    assert_eq!(made(&duel, "refund"), [(100, 1, 20 * GWEI)]);
+    assert_eq!(made(&duel, "sendL2Message"), [(110, 0, 5 * GWEI)]);
+    assert_eq!(made(&duel, "forceInclusion"), [(110 + 24 * 60 + 30, 1, 5 * GWEI)]);
+}
+
+#[test]
+fn a_transaction_on_ethereum_with_too_low_a_fee_is_replaced() {
+    // Ethereum is full for a while, and its price goes up. Then the account does not have enough ETH for some time.
+    let duel = ignored_refund(|age, world| {
+        world.evm.ethereum_full = minutes(110, 130).contains(&age);
+        world.evm.ethereum_price = match age / MINUTE {
+            ..113 => GWEI,
+            113..115 => 5 * GWEI,
+            115..120 => 6 * GWEI,
+            120..125 => 170 * GWEI,
+            _ => 40 * GWEI,
+        };
+    });
+    // They have the same number, so only one of them can ever run. The highest price that 0.1 ETH can pay is 166 gwei.
+    let expected = [(110, 0, 5 * GWEI), (115, 0, 30 * GWEI), (125, 0, 166_666_666_666)];
+    assert_eq!(made(&duel, "sendL2Message"), expected);
+}
+
+#[test]
+fn a_replacement_on_ethereum_offers_an_eighth_more() {
+    // The first one allows 5 gwei, and then the price is higher. Ethereum's nodes take another one with the same number
+    // only for more than that, so 5.5 gwei are too little, and the program waits until the account has more.
+    let duel = ignored_refund(|age, world| {
+        let minute = age / MINUTE;
+        world.evm.ethereum_full = (110..130).contains(&minute);
+        world.evm.ethereum_price = if minute < 113 { GWEI } else { 5 * GWEI + GWEI / 5 };
+        let enough = !(113..120).contains(&minute);
+        world.evm.payers.get_mut(&payer("buyer")).unwrap().eth =
+            if enough { ONE_ETH } else { 600_000 * GWEI / 2 * 11 };
+    });
+    let expected = [(110, 0, 5 * GWEI), (120, 0, 26 * GWEI)];
+    assert_eq!(made(&duel, "sendL2Message"), expected);
+}
+
+#[test]
+fn the_account_on_ethereum_can_be_filled_up_later() {
+    let mut said = Vec::new();
+    let mut duel = Duel::new(Role::Seller, ETH);
+    for age in times(0, 40 * HOUR) {
+        duel.run(age, age, |age, world, _| {
+            if age >= 10 * MINUTE {
+                world.evm.ignored.insert(BUYER);
+            }
+            // Enough when the refund is signed. But just then, somebody spends it.
+            let eth = if minutes(101, 200).contains(&age) {
+                GWEI
+            } else {
+                ONE_ETH
+            };
+            world.evm.payers.get_mut(&payer("buyer")).unwrap().eth = eth;
+            true
+        });
+        if let [(_, Step::Waiting(what))] = duel.honest.last[..]
+            && said.last().is_none_or(|(_, last)| *last != what)
+        {
+            said.push((age / MINUTE, what));
+        }
+    }
+    assert_eq!(duel.outcome(), Some(Outcome::Returned));
+    let refund = Waiting::Transaction(Call::Refund);
+    let expected = [
+        (0, Waiting::Transaction(Call::Open)),
+        (1, Waiting::Omb),
+        (100, refund),
+        (110, Waiting::EthereumFees),
+        (200, refund),
+    ];
+    assert_eq!(said.get(..5), Some(&expected[..]), "{said:?}");
+}
+
+#[test]
+fn the_price_rises_while_a_transaction_waits_on_ethereum() {
+    // Ethereum takes a day. Until then, the price on Arbitrum can be anything.
+    let force = 110 + 24 * 60 + 30;
+    for (high, from, to, refunds) in [
+        // The refund can pay a thousand times the price, so nothing changes.
+        (20 * GWEI, 1000, 2000, 1),
+        // Now it cannot, and there is another one with a higher fee. But when the day is over, the old one is fine.
+        (21 * GWEI, 1000, force, 2),
+        // The new one had enough time, too.
+        (21 * GWEI, 150, 2000, 2),
+    ] {
+        let duel = ignored_refund(|age, world| {
+            let rises = minutes(from, to).contains(&age);
+            world.evm.gas_price = if rises { high } else { GWEI / 50 };
+        });
+        let made = made(&duel, "refund");
+        assert_eq!(made.len(), refunds, "{made:?}");
+        assert!(made.iter().all(|(_, nonce, _)| *nonce == 1));
+    }
+}
+
+#[test]
+fn a_transaction_that_ethereum_brought_in_for_nothing_is_sent_again() {
+    // After T2, the refund waits in the inbox. In the one block in which it gets out, it cannot pay the price. That
+    // uses it up there, so it must go in again.
+    let mut duel = Duel::new(Role::Seller, ETH);
+    let back = 57 * HOUR;
+    let mut forced = 0;
+    for age in times(0, 120 * HOUR) {
+        let count = made(&duel, "forceInclusion").len();
+        let just_forced = count == 1 && forced == 0;
+        forced = count;
+        duel.world.borrow_mut().evm.gas_price = if just_forced { 100 * GWEI } else { GWEI / 50 };
+        duel.run(age, age, |age, world, _| {
+            if age >= 10 * MINUTE {
+                world.evm.ignored.insert(BUYER);
+            }
+            world.evm.gas_price = GWEI / 50;
+            age <= 5 * MINUTE || age >= back
+        });
+    }
+    assert_eq!(duel.outcome(), Some(Outcome::Returned));
+    assert_eq!(duel.change(), (0, 0));
+    let first = back / MINUTE + 10;
+    let day = 24 * 60 + 30;
+    let when = |kind| made(&duel, kind).iter().map(|tx| tx.0).collect::<Vec<_>>();
+    assert_eq!(made(&duel, "refund").len(), 1);
+    // The chain takes it out ten minutes after it was forced to, and half an hour later the program tries it again.
+    let again = first + day + 10 + 30;
+    assert_eq!(when("sendL2Message"), [first, again]);
+    assert_eq!(when("forceInclusion"), [first + day, again + day]);
 }
 
 #[test]
@@ -398,6 +567,49 @@ fn a_paused_token_is_paid_out_later() {
 }
 
 #[test]
+fn a_payment_can_go_to_another_address() {
+    // The issuer of the token has frozen the seller's account. Every payment to it fails, until the user names another
+    // address. The program remembers that, even if it is killed right after it.
+    const OTHER: EvmAddress = [0x0a; 20];
+    let mut pair = Pair::new(TOKEN);
+    let id = pair.ids[1];
+    pair.world
+        .borrow_mut()
+        .evm
+        .latest
+        .accounts
+        .get_mut(&SELLER)
+        .unwrap()
+        .frozen = true;
+    pair.world
+        .borrow_mut()
+        .evm
+        .fixed
+        .accounts
+        .get_mut(&SELLER)
+        .unwrap()
+        .frozen = true;
+    pair.run(0, 8 * HOUR, |_, _| [true, true]);
+    assert_eq!(pair.outcomes(), [Some(Outcome::Swapped), None]);
+    assert_eq!(pair.seller.waits_for(), Waiting::NextTry(Call::Payout));
+    let name = |program: &mut Program, to| program.with(|e, c| e.pay_out_to(id, to, c.clock));
+    assert_eq!(
+        name(&mut pair.seller, [0; 20]),
+        Err(EngineError::Contradiction("a payment to nobody"))
+    );
+    assert_eq!(name(&mut pair.seller, OTHER), Ok(()));
+    pair.seller.restart();
+    pair.run(8 * HOUR, 9 * HOUR, |_, _| [true, true]);
+    assert_eq!(pair.outcomes(), [Some(Outcome::Swapped); 2]);
+    assert_eq!(pair.world.borrow().evm.latest.accounts[&OTHER].token, PRICE);
+    assert_eq!(signed(&pair.seller, id, Call::PayoutTo(OTHER)), 1);
+    assert_eq!(
+        name(&mut pair.seller, OTHER),
+        Err(EngineError::Contradiction("the swap is over"))
+    );
+}
+
+#[test]
 fn a_jump_of_the_fees_is_no_problem() {
     // The price rises a hundredfold, and only for some minutes.
     let mut pair = Pair::new(ETH);
@@ -412,7 +624,8 @@ fn a_jump_of_the_fees_is_no_problem() {
 
 #[test]
 fn a_transaction_with_too_low_a_fee_is_replaced_at_once() {
-    // The seller has just signed the claim when Arbitrum stops. When it is back, everything costs ten times as much.
+    // The seller has just signed the claim when Arbitrum stops. When it is back, everything costs 1,500 times as much.
+    // The account has 1 ETH, and the claim may use 2.5 million gas, so it can pay 400 gwei for each unit.
     for outage in [1, 70] {
         let mut pair = Pair::new(ETH);
         let mut back = None;
@@ -425,7 +638,7 @@ fn a_transaction_with_too_low_a_fee_is_replaced_at_once() {
                 back = Some(age - MINUTE + outage * MINUTE); // it was signed at the moment before this one
             }
             if back == Some(age) {
-                world.evm.gas_price = 200_000_000;
+                world.evm.gas_price = 30 * GWEI;
                 world.evm.stopped = false;
             }
             [true, true]
@@ -436,10 +649,7 @@ fn a_transaction_with_too_low_a_fee_is_replaced_at_once() {
         let claims: Vec<_> = claims.map(|tx| (tx.at - START, tx.nonce, tx.max_fee)).collect();
         // They have the same nonce, so only one of them can ever run.
         let first = back.unwrap() - outage * MINUTE;
-        assert_eq!(
-            claims,
-            [(first, 0, 100_000_000), (back.unwrap(), 0, 1_000_000_000)]
-        );
+        assert_eq!(claims, [(first, 0, 20 * GWEI), (back.unwrap(), 0, 400 * GWEI)]);
     }
 }
 
@@ -447,7 +657,6 @@ fn a_transaction_with_too_low_a_fee_is_replaced_at_once() {
 fn a_transaction_never_costs_more_than_the_account_has() {
     // The buyer has 1 ETH and pays 0.9 of it. Arbitrum stops before the escrow opens, and when it is back, everything
     // costs much more. `open` may use 2.5 million gas here, so the buyer can pay 40 gwei for each unit.
-    const GWEI: u128 = 1_000_000_000;
     let normal = GWEI / 50;
     for (price, fees, outcome) in [
         (20 * GWEI, vec![5 * normal, 40 * GWEI], Outcome::Swapped),
@@ -558,6 +767,41 @@ fn omb_that_were_spent_elsewhere() {
 }
 
 #[test]
+fn a_deep_undo_after_the_confirmations_does_not_stop_the_claim() {
+    // The payment had all its confirmations and the buyer has said so. Then Ombre undoes even that. The seller's
+    // program sends it again. Or the seller's coins end up in another transaction. The seller has done everything that
+    // was agreed, so the swap goes on even then.
+    for elsewhere in [false, true] {
+        let mut pair = Pair::new(TOKEN);
+        pair.run(0, 3 * HOUR, |age, pair| {
+            let mut world = pair.world.borrow_mut();
+            if age == 40 * MINUTE {
+                assert!(
+                    world
+                        .evm
+                        .latest
+                        .escrows
+                        .values()
+                        .all(|e| e.state == EscrowState::Ready)
+                );
+                world.ombre.undo(30);
+                world.ombre.mine();
+                if elsewhere {
+                    world.ombre.spend_elsewhere(0);
+                }
+            }
+            [true, true]
+        });
+        if elsewhere {
+            assert_eq!(pair.outcomes(), [None, Some(Outcome::Swapped)]);
+            assert_eq!(pair.buyer.waits_for(), Waiting::Omb);
+        } else {
+            assert_eq!(pair.outcomes(), [Some(Outcome::Swapped); 2]);
+        }
+    }
+}
+
+#[test]
 fn a_silent_ombre_node_leads_to_a_refund_in_time() {
     // The buyer cannot see whether the OMB have arrived.
     for start in [2, 18, 30] {
@@ -646,6 +890,64 @@ fn a_payment_that_can_never_arrive_does_not_stop_the_next_one() {
     assert_eq!(shop.outcomes(), [failed, [Outcome::Swapped; 2]]);
 }
 
+#[test]
+fn several_swaps_share_the_account_on_ethereum() {
+    // Arbitrum stops for good when all payments are out. Three buyers confirm them, and one seller takes the payments.
+    // The buyers here even have the same account on Ethereum without knowing about each other. Then once more while
+    // Ethereum takes a transaction only at every other look, and while it is full for 25 minutes of each hour.
+    let is_full: [fn(u64, u64) -> bool; 3] = [
+        |_, _| false,
+        |look, _| look % 2 == 0,
+        |_, minute| minute % 60 < 25,
+    ];
+    for (is_full, (most, taken_over)) in is_full.into_iter().zip([(6, false), (6, false), (10, true)]) {
+        let mut looks = 0;
+        let mut shop = Shop::new(3);
+        let mut stopped = None;
+        shop.run(60 * HOUR, |age, world| {
+            world.evm.ethereum_full = is_full(looks, age / MINUTE);
+            looks += 1;
+            let paid = |tx: &ombre::Tx| tx.sent && tx.outputs.len() == 2;
+            if stopped.is_none() && world.ombre.txs.iter().filter(|tx| paid(tx)).count() == 3 {
+                stopped = Some(age);
+                world.evm.stopped = true;
+            }
+        });
+        assert!(stopped.is_some_and(|age| age < HOUR));
+        assert_eq!(shop.outcomes(), [[Outcome::Swapped; 2]; 3]);
+        let record = |n: usize| {
+            shop.seller
+                .engine
+                .as_ref()
+                .unwrap()
+                .swap(shop.buyers[n].1[0])
+                .unwrap()
+        };
+        let mut on_ethereum = Vec::new();
+        for tx in (0..3).flat_map(|n| record(n).transactions()) {
+            if matches!(tx.call, Call::Deposit(_) | Call::Force(_)) {
+                on_ethereum.push((tx.nonce, tx.at, tx.max_fee));
+            }
+        }
+        // Each claim goes into the inbox once. One transaction can force several of them out.
+        assert!((4..=most).contains(&on_ethereum.len()), "{on_ethereum:?}");
+        // While none of them gets into a block, each swap leaves the others ten minutes before it takes their number
+        // for an eighth more.
+        on_ethereum.sort();
+        let same_number = on_ethereum.windows(2).filter(|two| two[0].0 == two[1].0);
+        let mut count = 0;
+        for two in same_number {
+            let [(_, before, less), (_, after, more)] = two[..] else {
+                unreachable!()
+            };
+            assert_eq!(after, before + 10 * MINUTE);
+            assert_eq!(more, less + less / 8 + 1);
+            count += 1;
+        }
+        assert_eq!(count > 0, taken_over, "{on_ethereum:?}");
+    }
+}
+
 /// Several swaps at the same time: one seller with one wallet, and a buyer for each swap.
 struct Shop {
     world: Shared,
@@ -722,8 +1024,14 @@ impl Evm for Liar<'_> {
     fn send(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
         self.0.send(raw)
     }
-    fn send_through_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
-        self.0.send_through_ethereum(raw)
+    fn passage(&mut self, raw: &[u8], deposits: &[Word]) -> Result<Option<Passage>, NoAnswer> {
+        self.0.passage(raw, deposits)
+    }
+    fn sign_on_ethereum(&mut self, order: &EthereumOrder<'_>) -> Result<Signed, NoAnswer> {
+        self.0.sign_on_ethereum(order)
+    }
+    fn send_to_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
+        self.0.send_to_ethereum(raw)
     }
 }
 
@@ -815,8 +1123,10 @@ fn an_escrow_that_the_factory_did_not_announce_gets_no_omb() {
             "lie {number}"
         );
     }
-    let stopped = step_with_lie(&mut pair.seller, id, &|view| view.alive = false);
+    let stopped = step_with_lie(&mut pair.seller, id, &|view| view.alive = Some(false));
     assert_eq!(stopped, Ok(Step::Waiting(Waiting::Chain)));
+    let unclear = step_with_lie(&mut pair.seller, id, &|view| view.alive = None);
+    assert_eq!(unclear, Ok(Step::Waiting(Waiting::Chain)));
     let poor = step_with_lie(&mut pair.seller, id, &|view| view.eth = 1);
     assert_eq!(
         poor,
@@ -835,7 +1145,17 @@ fn absurd_numbers_do_no_harm() {
         &|view| (view.gas_price, view.data_gas) = (u128::MAX, u64::MAX),
         &|view| (view.eth, view.asset, view.allowance) = (0, 0, 0),
         &|view| (view.eth, view.asset, view.allowance) = (u128::MAX, u128::MAX, u128::MAX),
-        &|view| (view.nonce, view.ethereum) = (u64::MAX, Some(u64::MAX)),
+        &|view| {
+            (view.nonce, view.ethereum) = (
+                u64::MAX,
+                Some(EthereumView {
+                    time: u64::MAX,
+                    gas_price: u128::MAX,
+                    nonce: u64::MAX,
+                    eth: u128::MAX,
+                }),
+            )
+        },
     ];
     for (number, lie) in lies.into_iter().enumerate() {
         for minutes in [0, 16, 42, 60] {

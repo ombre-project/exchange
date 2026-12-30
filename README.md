@@ -14,10 +14,11 @@ that runs on your own computer, not a trading website.
 
 ## Status
 
-In development. **It cannot swap anything yet.** This version contains the protocol, the library that makes and checks
-the keys, the contract that holds the payment, and the engine that decides every step of a swap. The engine has only
-met simulated networks so far, and the contract is not on any network yet. The connection to real networks and the
-command line follow. Swaps on Ombre's mainnet stay switched off until that network has launched.
+In development. **You cannot use it yet.** This version contains the protocol, the library that makes and checks the
+keys, the contract that holds the payment, the engine that decides every step of a swap, and the connection to the nodes
+of both networks. Its tests run whole swaps with real nodes, all on one computer: Ombre's own node and wallet, and
+Foundry's Anvil in place of Arbitrum One and Ethereum. The contract is not on any public network yet. The command line
+follows. Swaps on Ombre's mainnet stay switched off until that network has launched.
 
 ## How a swap works
 
@@ -57,7 +58,7 @@ A swap takes about an hour when both sides are online. [docs/protocol.md](docs/p
 
 You need [Rust](https://rustup.rs), a C compiler such as GCC or Clang, and [Foundry](https://getfoundry.sh) 1.11.0 for
 the contracts. `rust-toolchain.toml` picks the Rust version and `contracts/foundry.toml` the Solidity compiler. The C
-compiler builds SQLite, which keeps the journal of the swaps.
+compiler builds SQLite, which keeps the journal of the swaps, and libsecp256k1, which signs Ethereum transactions.
 
 ```sh
 git clone https://git.code.sf.net/p/ombre/exchange ombre-exchange
@@ -71,8 +72,9 @@ forge test
 `forge test` checks the contract with one million secrets, which takes some minutes on a small computer.
 
 `tests/run-tests.py` runs all of this and repeats the contract tests with the rules of Ethereum's next upgrade. It adds
-two more tests: a second implementation in Python that checks the same vectors, and a check of the addresses with
-Ombre's own wallet. It needs Python 3.15 and `ombre-wallet-rpc` from Ombre's commit 3.18 (`9ce153fe7`) or later:
+the tests with real nodes, a second implementation in Python that checks the same vectors, and a check of the addresses
+with Ombre's own wallet. It needs Python 3.15, and `ombred` and `ombre-wallet-rpc` from Ombre's commit 3.18
+(`9ce153fe7`) or later:
 
 ```sh
 python3.15 tests/run-tests.py --ombre-bin ~/ombre/build/release/bin
@@ -86,6 +88,8 @@ python3.15 tests/run-tests.py --ombre-bin ~/ombre/build/release/bin
 | `crates/swap-keys` | The library for keys, proofs and addresses |
 | `crates/swap-engine` | The engine: decides every step of a swap and writes the journal |
 | `crates/swap-engine/tests` | Its tests with simulated networks: outages, cheaters, and a kill at every moment |
+| `crates/swap-nodes` | The connection to Arbitrum One, Ethereum, and the user's own Ombre node and wallet |
+| `crates/swap-nodes/tests` | Its tests with real nodes: whole swaps, sources that lie, and a kill at every transaction |
 | `contracts/src` | The escrow, its factory and the key check on Ombre's curve, in Solidity |
 | `contracts/test` | Their tests |
 | `tests/vectors.txt` | Test vectors that Rust, Solidity and Python check |

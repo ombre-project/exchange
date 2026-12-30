@@ -72,6 +72,8 @@ pub(crate) enum Entry {
     Revealed(SpendShare),
     /// The OMB of the joint address are in this side's own wallet.
     Collected { txid: Word },
+    /// The user wants a payment that failed to go to this address.
+    Recipient(EvmAddress),
     /// Nothing is left to do.
     Finished(Outcome),
 }
@@ -114,6 +116,7 @@ pub struct Record {
     pub(crate) delivered: bool,
     pub(crate) revealed: Option<SpendShare>,
     pub(crate) collected: Option<Word>,
+    pub(crate) recipient: Option<EvmAddress>,
     pub(crate) outcome: Option<Outcome>,
 }
 
@@ -136,6 +139,7 @@ impl Record {
             delivered: false,
             revealed: None,
             collected: None,
+            recipient: None,
             outcome: None,
         })
     }
@@ -171,7 +175,8 @@ impl Record {
         payment.map(|payment| payment.txid)
     }
 
-    /// The transactions that this side has signed, in order. At most one with the same nonce can ever run.
+    /// The transactions that this side has signed, in order. Of those on the same chain, at most one with the same
+    /// nonce can ever run.
     pub fn transactions(&self) -> &[SignedCall] {
         &self.signed
     }
@@ -191,6 +196,13 @@ impl Record {
     /// Whether this side has signed such a transaction. A claim or refund then counts as public.
     pub(crate) fn has_signed(&self, call: Call) -> bool {
         self.signed.iter().any(|signed| signed.call == call)
+    }
+
+    /// Whether this side has signed the transaction with this hash for the chain of the swap.
+    fn carries(&self, hash: Word) -> bool {
+        self.signed
+            .iter()
+            .any(|signed| signed.hash == hash && !signed.call.is_on_ethereum())
     }
 
     /// Takes over one entry that was made at `time`, or refuses it and changes nothing.
@@ -218,6 +230,15 @@ impl Record {
                 refuse(self.agreed.is_none(), "a transaction without agreed keys")?;
                 let (own, why) = match call {
                     Call::Payout => (true, ""),
+                    Call::PayoutTo(to) => (
+                        self.recipient == Some(to),
+                        "a payment to an address that nobody named",
+                    ),
+                    Call::Deposit(of) => (self.carries(of), "an unknown transaction for the inbox"),
+                    Call::Force(of) => (
+                        self.has_signed(Call::Deposit(of)),
+                        "a transaction that is not in the inbox",
+                    ),
                     Call::Claim => (seller && self.delivered, "a claim without a delivered payment"),
                     Call::Ready => (
                         !seller && !self.has_signed(Call::Refund),
@@ -281,6 +302,10 @@ impl Record {
                     "OMB collected without the other side's secret",
                 )?;
                 self.collected = Some(txid);
+            }
+            Entry::Recipient(to) => {
+                refuse(to == [0; 20], "a payment to nobody")?;
+                self.recipient = Some(to);
             }
             Entry::Finished(outcome) => {
                 let at_stake = self.payment_out && !self.payment_impossible;
@@ -347,16 +372,19 @@ impl Entry {
                 hash,
                 raw,
             } => {
-                let (code, amount) = match call {
-                    Call::Approve(amount) => (1, *amount),
-                    Call::Open => (2, 0),
-                    Call::Ready => (3, 0),
-                    Call::Claim => (4, 0),
-                    Call::Refund => (5, 0),
-                    Call::Payout => (6, 0),
+                let call = match call {
+                    Call::Approve(amount) => new().u8(1).u128(*amount),
+                    Call::Open => new().u8(2),
+                    Call::Ready => new().u8(3),
+                    Call::Claim => new().u8(4),
+                    Call::Refund => new().u8(5),
+                    Call::Payout => new().u8(6),
+                    Call::PayoutTo(to) => new().u8(7).bytes(to),
+                    Call::Deposit(of) => new().u8(8).bytes(of),
+                    Call::Force(of) => new().u8(9).bytes(of),
                 };
-                let content = new().u8(code).u128(amount).u64(*nonce).u128(*max_fee);
-                ("signed", content.bytes(hash).long(raw).end())
+                let content = call.u64(*nonce).u128(*max_fee).bytes(hash).long(raw);
+                ("signed", content.end())
             }
             Self::Payment(payment) => ("payment", new().bytes(&payment.txid).long(&payment.data).end()),
             Self::PaymentOut => ("payment out", Vec::new()),
@@ -364,6 +392,7 @@ impl Entry {
             Self::Delivered => ("delivered", Vec::new()),
             Self::Revealed(share) => ("revealed", share.to_bytes().to_vec()),
             Self::Collected { txid } => ("collected", txid.to_vec()),
+            Self::Recipient(to) => ("recipient", to.to_vec()),
             Self::Finished(outcome) => {
                 let code = OUTCOMES.iter().take_while(|other| *other != outcome).count();
                 ("finished", new().u32(code as u32).end())
@@ -381,13 +410,16 @@ impl Entry {
             },
             "opened" => Self::Opened { at: r.u64()? },
             "signed" => {
-                let call = match (r.u8()?, r.u128()?) {
-                    (1, amount) => Call::Approve(amount),
-                    (2, 0) => Call::Open,
-                    (3, 0) => Call::Ready,
-                    (4, 0) => Call::Claim,
-                    (5, 0) => Call::Refund,
-                    (6, 0) => Call::Payout,
+                let call = match r.u8()? {
+                    1 => Call::Approve(r.u128()?),
+                    2 => Call::Open,
+                    3 => Call::Ready,
+                    4 => Call::Claim,
+                    5 => Call::Refund,
+                    6 => Call::Payout,
+                    7 => Call::PayoutTo(r.bytes()?),
+                    8 => Call::Deposit(r.bytes()?),
+                    9 => Call::Force(r.bytes()?),
                     _ => return Err(BadBytes),
                 };
                 let (nonce, max_fee, hash) = (r.u64()?, r.u128()?, r.bytes()?);
@@ -408,6 +440,7 @@ impl Entry {
             "delivered" => Self::Delivered,
             "revealed" => Self::Revealed(SpendShare::from_bytes(&r.bytes()?).map_err(|_| BadBytes)?),
             "collected" => Self::Collected { txid: r.bytes()? },
+            "recipient" => Self::Recipient(r.bytes()?),
             "finished" => Self::Finished(*OUTCOMES.get(r.u32()? as usize).ok_or(BadBytes)?),
             _ => return Err(BadBytes),
         };

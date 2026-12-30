@@ -167,7 +167,9 @@ struct Case<'a> {
     chain: u64,
     fixed_age: u64,
     ethereum: Option<u64>,
-    alive: bool,
+    /// Whether the account on Ethereum has enough ETH for the whole way through it.
+    rich: bool,
+    alive: Option<bool>,
     /// The later one of the chain's clock and the computer's, and the time in the real world.
     now: u64,
     real: u64,
@@ -176,7 +178,8 @@ struct Case<'a> {
 impl Case<'_> {
     /// Whether the chain can never again have a block before this moment.
     fn passed(&self, age: u64) -> bool {
-        self.fixed_age >= age || (!self.alive && self.ethereum.is_some_and(|ethereum| ethereum >= age))
+        self.fixed_age >= age
+            || (self.alive == Some(false) && self.ethereum.is_some_and(|ethereum| ethereum >= age))
     }
 
     fn arrived(&self, arrival: Arrival) -> bool {
@@ -210,18 +213,23 @@ fn in_every_situation(records: &[Record], mut check: impl FnMut(&Case<'_>, Next,
     for (number, record) in records.iter().enumerate() {
         for (latest, fixed, paid_out) in states {
             for chain in ages() {
-                for (lag, alive, with_ethereum, clock_error) in situations() {
+                for (lag, alive, eth, clock_error) in situations() {
                     let fixed_age = chain.saturating_sub(lag);
                     let clock = (OPENED + chain).checked_add_signed(clock_error).unwrap();
-                    let ethereum = with_ethereum
-                        .then(|| clock - OPENED.min(clock))
+                    let ethereum = eth
+                        .map(|_| clock - OPENED.min(clock))
                         .map(|age| age.saturating_sub(780));
                     let evm = EvmView {
                         chain_id: ARBITRUM_ONE,
                         latest: snapshot(record, latest, chain, paid_out[0]),
                         fixed: snapshot(record, fixed, fixed_age, paid_out[1]),
                         alive,
-                        ethereum: ethereum.map(|age| OPENED + age),
+                        ethereum: ethereum.map(|age| EthereumView {
+                            time: OPENED + age,
+                            gas_price: ETHEREUM_PRICE,
+                            nonce: 0,
+                            eth: eth.unwrap_or(0),
+                        }),
                         gas_price: 1,
                         data_gas: 0,
                         nonce: 0,
@@ -238,7 +246,7 @@ fn in_every_situation(records: &[Record], mut check: impl FnMut(&Case<'_>, Next,
                         let decision = next(record, &view, &PROFILE);
                         let what = format!(
                             "record {number}, {latest:?} after {chain} s, final {fixed:?} after {fixed_age} s, \
-                             paid out {paid_out:?}, alive {alive}, Ethereum {ethereum:?}, \
+                             paid out {paid_out:?}, alive {alive:?}, Ethereum {ethereum:?} with {eth:?}, \
                              clock error {clock_error}, {omb:?}: {decision:?}"
                         );
                         let now = chain.max(clock.saturating_sub(OPENED));
@@ -253,6 +261,7 @@ fn in_every_situation(records: &[Record], mut check: impl FnMut(&Case<'_>, Next,
                             chain,
                             fixed_age,
                             ethereum,
+                            rich: eth == Some(PASSAGE),
                             alive,
                             now,
                             real,
@@ -267,15 +276,20 @@ fn in_every_situation(records: &[Record], mut check: impl FnMut(&Case<'_>, Next,
     count
 }
 
-/// How far the final block is behind, whether there are new blocks, whether there is a way through Ethereum, and how
-/// far the computer's clock is ahead of the chain's.
-fn situations() -> Vec<(u64, bool, bool, i64)> {
+/// What one unit of gas costs on Ethereum, and the least ETH for the way through it: 1.6 million gas at twice the
+/// price.
+const ETHEREUM_PRICE: u128 = 3;
+const PASSAGE: u128 = 1_600_000 * 2 * ETHEREUM_PRICE;
+
+/// How far the final block is behind, whether there are new blocks, how much ETH the account on Ethereum has if there
+/// is a way through it, and how far the computer's clock is ahead of the chain's.
+fn situations() -> Vec<(u64, Option<bool>, Option<u128>, i64)> {
     let mut all = Vec::new();
     for lag in [0, 900, 3 * HOUR] {
-        for alive in [true, false] {
-            for with_ethereum in [true, false] {
+        for alive in [Some(true), Some(false), None] {
+            for eth in [Some(PASSAGE), Some(PASSAGE - 1), None] {
                 for clock_error in [0, -(HOUR as i64), 24 * HOUR as i64] {
-                    all.push((lag, alive, with_ethereum, clock_error));
+                    all.push((lag, alive, eth, clock_error));
                 }
             }
         }
@@ -342,6 +356,8 @@ fn the_buyer_follows_the_rules_in_every_situation() {
             Some(Arrival::Confirmed) => false,
         };
         let worthless = case.omb.is_some_and(|omb| omb.empty);
+        // Without enough ETH there, only a transaction that is signed already goes through Ethereum.
+        let way = |call| case.ethereum.is_some() && (case.rich || case.record.has_signed(call));
         // The payment has come back, but it is still in the escrow.
         let stuck = case.latest == EscrowState::Refunded && !case.paid_out[0];
         match decision {
@@ -355,15 +371,15 @@ fn the_buyer_follows_the_rules_in_every_situation() {
                 if !case.passed(T2) {
                     assert!(before_t1 && !confirming, "{what}");
                     assert!(refunding || time_for_refund, "{what}");
-                    assert!(!directly || case.alive || worthless, "{what}");
+                    assert!(!directly || case.alive == Some(true) || worthless, "{what}");
                     let last = if worthless || refunding { T1 } else { T1 - FORCED };
                     assert_eq!(
                         through_ethereum.is_some(),
-                        case.ethereum.is_some() && case.real <= last,
+                        way(Call::Refund) && case.real <= last,
                         "{what}"
                     );
                 }
-                assert!(through_ethereum.is_none() || case.ethereum.is_some(), "{what}");
+                assert!(through_ethereum.is_none() || way(Call::Refund), "{what}");
                 assert!(directly || through_ethereum.is_some(), "{what}");
             }
             Next::Send {
@@ -374,8 +390,13 @@ fn the_buyer_follows_the_rules_in_every_situation() {
                 sent[1] += 1;
                 assert!(directly && before_t1 && !refunding && !case.passed(T2), "{what}");
                 assert!(confirming || case.arrived(Arrival::Confirmed), "{what}");
-                let in_time = case.real <= T1 - FORCED && case.ethereum.is_some();
-                assert_eq!(through_ethereum.is_some(), in_time, "{what}");
+                // It contains no secret, so it is never too late to try.
+                let possible = case.real <= T1 && way(Call::Ready);
+                assert_eq!(
+                    through_ethereum,
+                    possible.then_some(OPENED + T1 - FORCED),
+                    "{what}"
+                );
             }
             Next::Send {
                 call: Call::Payout,
@@ -383,7 +404,11 @@ fn the_buyer_follows_the_rules_in_every_situation() {
                 through_ethereum,
             } => {
                 assert!(stuck && directly, "{what}");
-                assert_eq!(through_ethereum.is_some(), case.ethereum.is_some(), "{what}");
+                assert_eq!(
+                    through_ethereum.is_some(),
+                    case.ethereum.is_some() && case.rich,
+                    "{what}"
+                );
             }
             Next::Send { call, .. } => panic!("the buyer sends {call} in {what}"),
             Next::MakePayment => panic!("{what}"),
@@ -414,7 +439,8 @@ fn the_buyer_follows_the_rules_in_every_situation() {
                     "{what}"
                 );
                 let last = if refunding { T1 } else { T1 - FORCED };
-                let possible = case.alive || worthless || (case.real <= last && case.ethereum.is_some());
+                let possible =
+                    case.alive == Some(true) || worthless || (case.real <= last && way(Call::Refund));
                 assert!(
                     !(before_t1 && (time_for_refund || refunding) && possible),
                     "{what}"
@@ -460,17 +486,19 @@ fn the_seller_follows_the_rules_in_every_situation() {
             return;
         }
         let undecided = matches!(case.latest, EscrowState::Open | EscrowState::Ready);
-        // The buyer cannot take the payment back any more, whatever happens to blocks that are not final.
-        let certain = case.fixed == EscrowState::Ready || case.passed(T1);
+        // The buyer cannot take the payment back any more, whatever happens to blocks that are not final. Or `b` is
+        // out.
         let claiming = r.has_signed(Call::Claim);
-        let direct = case.alive && (claiming || case.now <= T2 - OUTAGE);
-        let forced = case.ethereum.is_some() && case.real <= if claiming { T2 } else { T2 - FORCED };
+        let certain = claiming || case.fixed == EscrowState::Ready || case.passed(T1);
+        let direct = case.alive == Some(true) && (claiming || case.now <= T2 - OUTAGE);
+        let way = case.ethereum.is_some() && (case.rich || claiming);
+        let forced = way && case.real <= if claiming { T2 } else { T2 - FORCED };
         let can_claim =
             undecided && r.delivered && !known && certain && case.chain < T2 && (direct || forced);
         let can_pay = case.latest == EscrowState::Open
             && case.fixed == EscrowState::Open
             && case.now <= 5400
-            && case.alive
+            && case.alive == Some(true)
             && case.omb.is_some()
             && !r.payment_out;
         let stuck = case.latest == EscrowState::Claimed && !known && !case.paid_out[0];
@@ -490,7 +518,11 @@ fn the_seller_follows_the_rules_in_every_situation() {
                 through_ethereum,
             } => {
                 assert!(stuck && directly, "{what}");
-                assert_eq!(through_ethereum.is_some(), case.ethereum.is_some(), "{what}");
+                assert_eq!(
+                    through_ethereum.is_some(),
+                    case.ethereum.is_some() && case.rich,
+                    "{what}"
+                );
             }
             Next::Send { call, .. } => panic!("the seller sends {call} in {what}"),
             Next::MakePayment => assert!(can_pay && r.payment.is_none(), "{what}"),
@@ -524,7 +556,7 @@ fn the_seller_follows_the_rules_in_every_situation() {
                     // What the user gets to read while the claim has to wait
                     let expected = if !claiming && case.now > T2 - OUTAGE {
                         Waiting::Refund
-                    } else if !case.alive {
+                    } else if case.alive != Some(true) {
                         Waiting::Chain
                     } else if case.latest == EscrowState::Ready || case.chain >= T1 {
                         Waiting::Final
@@ -580,7 +612,7 @@ fn before_the_opening(record: &Record, mut check: impl FnMut(EvmView, u64)) {
                 if fixed > time {
                     continue;
                 }
-                for alive in [true, false] {
+                for alive in [Some(true), Some(false), None] {
                     let at = |time| snapshot(record, EscrowState::None, time - OPENED.min(time), false);
                     let evm = EvmView {
                         chain_id: ARBITRUM_ONE,
@@ -590,7 +622,12 @@ fn before_the_opening(record: &Record, mut check: impl FnMut(EvmView, u64)) {
                             ..at(fixed)
                         },
                         alive,
-                        ethereum: Some(clock),
+                        ethereum: Some(EthereumView {
+                            time: clock,
+                            gas_price: 1,
+                            nonce: 0,
+                            eth: u128::MAX,
+                        }),
                         gas_price: 2,
                         data_gas: 1000,
                         nonce: 0,
@@ -640,8 +677,10 @@ fn the_buyer_opens_the_escrow_only_in_time_and_with_enough_money() {
                             format!("{asset:?}, begun {begun}, enough {enough}, {evm:?}, {clock}, {omb:?}");
                         let now = clock.max(evm.latest.time);
                         let over = evm.fixed.time > OPEN_BY || (!begun && now + 300 > OPEN_BY);
-                        let prepared =
-                            omb.is_some() && evm.alive && clock.abs_diff(evm.latest.time) <= 600 && enough;
+                        let prepared = omb.is_some()
+                            && evm.alive == Some(true)
+                            && clock.abs_diff(evm.latest.time) <= 600
+                            && enough;
                         let expected = if asset == ETH || allowance >= 1000 {
                             Call::Open
                         } else if asset == TOKEN && allowance != 0 {
@@ -719,7 +758,7 @@ fn an_escrow_that_opened_too_late_gets_no_omb() {
             chain_id: ARBITRUM_ONE,
             latest: block.clone(),
             fixed: block,
-            alive: true,
+            alive: Some(true),
             ethereum: None,
             gas_price: 1,
             data_gas: 0,

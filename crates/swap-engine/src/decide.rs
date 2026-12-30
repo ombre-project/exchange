@@ -4,7 +4,7 @@
 //! [`next`] only computes. It gets what is known about the swap and what the chains show now, and gives one step. The
 //! engine saves that step or does it, and then asks again. So it does not matter when the program was stopped.
 
-use crate::chain::{Call, EscrowState, EvmView, Incoming, Snapshot};
+use crate::chain::{Call, EscrowState, EthereumView, EvmView, Incoming, Snapshot};
 use crate::profile::{ChainProfile, ETH, Times};
 use crate::record::{Agreed, Entry, Outcome, Record};
 use core::fmt;
@@ -87,6 +87,8 @@ pub enum Waiting {
     Funds,
     /// This side's account does not have enough ETH for the fees.
     Fees,
+    /// The account that pays on Ethereum does not have enough ETH.
+    EthereumFees,
     /// Another OMB payment of this wallet is not in a block yet.
     Wallet,
     /// For the escrow to be opened.
@@ -120,6 +122,7 @@ impl fmt::Display for Waiting {
             Self::Clock => "because the clocks of the chain and of this computer differ",
             Self::Funds => "because the account does not have the agreed payment",
             Self::Fees => "because the account does not have enough ETH for the fees",
+            Self::EthereumFees => "because the account that pays on Ethereum does not have enough ETH",
             Self::Wallet => "until another OMB payment is in a block",
             Self::Opening => "for the escrow to be opened",
             Self::Final => "until the last step is final",
@@ -140,8 +143,8 @@ pub(crate) enum Next {
     Wait(Waiting),
     /// Save this. It is a decision, or something that the chains have shown.
     Save(Entry),
-    /// Bring this transaction into a block: by sending it to the chain, through Ethereum, or both. The way through
-    /// Ethereum is safe until the given moment.
+    /// Bring this transaction into a block: by sending it to the chain, through Ethereum, or both. If it is to take the
+    /// way through Ethereum, that is safe until the given moment.
     Send {
         call: Call,
         directly: bool,
@@ -289,21 +292,30 @@ impl Situation<'_> {
     /// up to a day back. So only the chain's final clock counts. Ethereum's clock takes its place while the chain makes
     /// no blocks at all: the next one, made by a transaction from Ethereum, cannot be dated before that.
     fn has_passed(&self, moment: u64) -> bool {
-        let by_ethereum = self.evm.ethereum.is_some_and(|time| time >= moment);
-        self.evm.fixed.time >= moment || (!self.evm.alive && by_ethereum)
+        let by_ethereum = self
+            .evm
+            .ethereum
+            .as_ref()
+            .is_some_and(|ethereum| ethereum.time >= moment);
+        self.evm.fixed.time >= moment || (self.evm.alive == Some(false) && by_ethereum)
     }
 
-    /// The way through Ethereum, if there is one and it is not too late for it.
-    fn through_ethereum(&self, until: u64) -> Option<u64> {
-        (self.evm.ethereum.is_some() && self.real_time <= until).then_some(until)
+    /// The way through Ethereum, if there is one and it is not later than `until`. It is safe until `safe`. The account
+    /// there must have enough ETH before a transaction relies on this way. Once it is signed, it has to get in anyway.
+    fn through_ethereum(&self, call: Call, safe: u64, until: u64) -> Option<u64> {
+        let enough =
+            |ethereum: &EthereumView| ethereum.eth >= self.profile.passage_reserve(ethereum.gas_price);
+        let ethereum = self.evm.ethereum.as_ref()?;
+        let possible = self.record.has_signed(call) || enough(ethereum);
+        (possible && self.real_time <= until).then_some(safe)
     }
 
     /// Sends a transaction in every possible way. It can do no harm if it is late.
-    fn send(&self, call: Call, until: u64) -> Next {
+    fn send(&self, call: Call, safe: u64, until: u64) -> Next {
         Next::Send {
             call,
             directly: true,
-            through_ethereum: self.through_ethereum(until),
+            through_ethereum: self.through_ethereum(call, safe, until),
         }
     }
 
@@ -311,7 +323,8 @@ impl Situation<'_> {
     fn settle(&self, outcome: Outcome) -> Next {
         let (latest, fixed) = (&self.evm.latest, &self.evm.fixed);
         if !latest.paid_out {
-            self.send(Call::Payout, u64::MAX)
+            let call = self.record.recipient.map_or(Call::Payout, Call::PayoutTo);
+            self.send(call, u64::MAX, u64::MAX)
         } else if fixed.state == latest.state && fixed.paid_out {
             finish(outcome)
         } else {
@@ -358,7 +371,8 @@ impl Situation<'_> {
             if self.omb.is_none() {
                 return Next::Wait(Waiting::OmbreNode);
             }
-            if !evm.alive || self.clock.abs_diff(evm.latest.time) > self.profile.clock_tolerance {
+            if evm.alive != Some(true) || self.clock.abs_diff(evm.latest.time) > self.profile.clock_tolerance
+            {
                 return Next::Wait(Waiting::Clock);
             }
             // The approvals may have been paid already.
@@ -390,7 +404,7 @@ impl Situation<'_> {
 
         // From T2 on, it is the buyer's turn for good.
         if self.has_passed(d.t2) {
-            return self.send(Call::Refund, u64::MAX);
+            return self.send(Call::Refund, u64::MAX, u64::MAX);
         }
         if evm.latest.turn != Some(Role::Buyer) || evm.latest.time >= d.t1 {
             return Next::Wait(Waiting::Claim);
@@ -402,7 +416,7 @@ impl Situation<'_> {
         let refunding = self.record.has_signed(Call::Refund);
         let confirming = self.record.has_signed(Call::Ready);
         if confirming || (self.arrival() == Some(Arrival::Confirmed) && !refunding) {
-            return self.send(Call::Ready, d.buyer_safe);
+            return self.send(Call::Ready, d.buyer_safe, d.t1);
         }
         let give_up = match self.arrival() {
             _ if refunding => true,
@@ -420,8 +434,9 @@ impl Situation<'_> {
         }
         // As long as nothing has arrived, `a` is worth nothing. And once it is out, holding back protects nothing.
         let harmless = self.omb.is_some_and(|omb| omb.empty);
-        let directly = evm.alive || harmless;
-        let through_ethereum = self.through_ethereum(if harmless || refunding { d.t1 } else { d.buyer_safe });
+        let directly = evm.alive == Some(true) || harmless;
+        let until = if harmless || refunding { d.t1 } else { d.buyer_safe };
+        let through_ethereum = self.through_ethereum(Call::Refund, d.buyer_safe, until);
         if directly || through_ethereum.is_some() {
             Next::Send {
                 call: Call::Refund,
@@ -475,7 +490,7 @@ impl Situation<'_> {
         if !paid(&evm.fixed) || !paid(&evm.latest) {
             return Next::Wait(Waiting::Final);
         }
-        if !evm.alive {
+        if evm.alive != Some(true) {
             return Next::Wait(Waiting::Chain);
         }
         if self.omb.is_none() {
@@ -503,12 +518,14 @@ impl Situation<'_> {
         if evm.latest.time >= d.t2 {
             return Next::Wait(Waiting::Refund);
         }
-        // A claim that comes too late is worse than none. But once `b` is out, holding back protects nothing.
+        // A claim that comes too early or too late is worse than none. But once `b` is out, holding back protects
+        // nothing.
         let claiming = self.record.has_signed(Call::Claim);
         let in_time = claiming || self.now <= d.seller_last;
-        if evm.fixed.state == EscrowState::Ready || self.has_passed(d.t1) {
-            let directly = in_time && evm.alive;
-            let through_ethereum = self.through_ethereum(if claiming { d.t2 } else { d.seller_safe });
+        if claiming || evm.fixed.state == EscrowState::Ready || self.has_passed(d.t1) {
+            let directly = in_time && evm.alive == Some(true);
+            let until = if claiming { d.t2 } else { d.seller_safe };
+            let through_ethereum = self.through_ethereum(Call::Claim, d.seller_safe, until);
             if directly || through_ethereum.is_some() {
                 return Next::Send {
                     call: Call::Claim,
@@ -519,7 +536,7 @@ impl Situation<'_> {
         }
         Next::Wait(match evm.latest.turn {
             _ if !in_time => Waiting::Refund,
-            _ if !evm.alive => Waiting::Chain,
+            _ if evm.alive != Some(true) => Waiting::Chain,
             Some(Role::Seller) => Waiting::Final,
             _ => Waiting::Ready,
         })

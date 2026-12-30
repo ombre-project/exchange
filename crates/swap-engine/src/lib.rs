@@ -3,7 +3,7 @@
 //! not lose its coins if the program stops at any moment. `docs/protocol.md` explains the rules.
 //!
 //! The engine has no connection of its own. Whoever uses it implements two traits: [`Evm`] for the chain with ETH and
-//! the stablecoins, and [`Ombre`] for the user's own Ombre node and wallet.
+//! the stablecoins, and [`Ombre`] for the user's own Ombre node and wallet. The crate `swap-nodes` does that.
 //!
 //! 1. [`Engine::offer`] or [`Engine::take`] begins a [`Talk`], and [`Engine::receive`] handles the messages of the
 //!    other side. Four messages later, both sides have the same deal and the same joint address.
@@ -24,13 +24,13 @@ mod record;
 mod talk;
 
 pub use chain::{
-    Call, Chains, EscrowState, Evm, EvmView, Incoming, NoAnswer, Ombre, OmbreNode, Order, Payment, Place,
-    Reserve, Sending, Signed, Snapshot, Watch,
+    Call, Chains, EscrowState, EthereumOrder, EthereumView, Evm, EvmView, Incoming, NoAnswer, Ombre,
+    OmbreNode, Order, Passage, Payment, Place, Reserve, Sending, Signed, Snapshot, Watch,
 };
 pub use decide::{Deadlines, Waiting, turn};
 pub use engine::{Engine, EngineError, Step};
 pub use journal::{Journal, JournalError};
 pub use message::Trade;
-pub use profile::{Asset, ChainProfile, GasLimits, Limits, Times};
+pub use profile::{Asset, ChainProfile, GasLimits, Inbox, Limits, Times};
 pub use record::{Outcome, Record, SignedCall, SwapId};
 pub use talk::{Refusal, Reply, Talk};

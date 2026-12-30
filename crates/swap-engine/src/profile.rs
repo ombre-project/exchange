@@ -52,8 +52,25 @@ pub struct GasLimits {
     pub ready: u64,
     /// For `claim` and `refund`.
     pub take: u64,
-    /// For `payout`.
+    /// For `payout` and `payoutTo`.
     pub payout: u64,
+    /// On Ethereum: for putting a transaction into the inbox.
+    pub deposit: u64,
+    /// On Ethereum: for forcing the chain to take it out.
+    pub force: u64,
+}
+
+/// The contracts of the chain on Ethereum. They are the way in if the chain's own way does not work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inbox {
+    /// The number that identifies Ethereum.
+    pub ethereum: u64,
+    /// Takes the transactions of users.
+    pub inbox: EvmAddress,
+    /// Keeps them in order.
+    pub bridge: EvmAddress,
+    /// Can be forced to take over what has waited for too long.
+    pub sequencer_inbox: EvmAddress,
 }
 
 /// One EVM chain. All times are in seconds.
@@ -67,6 +84,8 @@ pub struct ChainProfile {
     pub network: Network,
     /// The contract that opens escrows. Without it, no swap can start.
     pub factory: Option<EvmAddress>,
+    /// The way through Ethereum, if the chain has one.
+    pub inbox: Option<Inbox>,
     /// What a swap can be paid with.
     pub assets: &'static [Asset],
     /// The times for each number of confirmations that this program accepts.
@@ -87,6 +106,9 @@ pub struct ChainProfile {
     pub gas: GasLimits,
     /// A transaction may cost this many times the current price, and the account must have that much.
     pub fee_margin: u32,
+    /// Once something is at stake, a transaction may cost this many times the current price, as far as the account has
+    /// that much. In the inbox on Ethereum, it must still be worth taking after a day.
+    pub urgent_margin: u32,
 }
 
 impl ChainProfile {
@@ -97,6 +119,12 @@ impl ChainProfile {
         chain_id: swap_keys::ARBITRUM_ONE,
         network: Network::Mainnet,
         factory: None,
+        inbox: Some(Inbox {
+            ethereum: 1,
+            inbox: address("4Dbd4fc535Ac27206064B68FfCf827b0A60BAB3f"),
+            bridge: address("8315177aB297bA92A06054cE80a67Ed4DBd7ed3a"),
+            sequencer_inbox: address("1c479675ad559DC151F6Ec7ed3FbF8ceE79582B6"),
+        }),
         assets: &[
             token("ETH", "0000000000000000000000000000000000000000", 18),
             token("USDC", "af88d065e77c8cC2239327C5EDb3A432268e5831", 6),
@@ -117,8 +145,11 @@ impl ChainProfile {
             ready: 300_000,
             take: 2_000_000,
             payout: 1_500_000,
+            deposit: 600_000,
+            force: 1_000_000,
         },
         fee_margin: 5,
+        urgent_margin: 1000,
     };
 
     /// The asset with this address.
@@ -140,9 +171,18 @@ impl ChainProfile {
             Call::Open => self.gas.open,
             Call::Ready => self.gas.ready,
             Call::Claim | Call::Refund => self.gas.take,
-            Call::Payout => self.gas.payout,
+            Call::Payout | Call::PayoutTo(_) => self.gas.payout,
+            Call::Deposit(_) => return self.gas.deposit,
+            Call::Force(_) => return self.gas.force,
         };
         limit.saturating_add(data_gas.saturating_mul(self.fee_margin.into()))
+    }
+
+    /// The ETH that the account on Ethereum must hold before a transaction may rely on the way through it: for both
+    /// steps, at twice the current price.
+    pub(crate) fn passage_reserve(&self, gas_price: u128) -> u128 {
+        let gas = u128::from(self.gas.deposit.saturating_add(self.gas.force));
+        gas.saturating_mul(gas_price).saturating_mul(2)
     }
 
     /// The ETH that an account must hold for the fees of all transactions that one side may need in a swap, with or
@@ -197,21 +237,25 @@ const fn times(confirmations: u32, decide: u64, t1: u32, t2: u32) -> Times {
     }
 }
 
-const fn token(name: &'static str, address: &str, decimals: u8) -> Asset {
-    let text = address.as_bytes();
+const fn token(name: &'static str, text: &str, decimals: u8) -> Asset {
+    Asset {
+        name,
+        address: address(text),
+        decimals,
+        approve_from_zero: false,
+    }
+}
+
+const fn address(text: &str) -> EvmAddress {
+    let text = text.as_bytes();
     assert!(text.len() == 40, "an address has 40 hexadecimal digits");
-    let mut address = ETH;
+    let mut address = [0; 20];
     let mut i = 0;
     while i < 20 {
         address[i] = digit(text[2 * i]) << 4 | digit(text[2 * i + 1]);
         i += 1;
     }
-    Asset {
-        name,
-        address,
-        decimals,
-        approve_from_zero: false,
-    }
+    address
 }
 
 const fn digit(c: u8) -> u8 {

@@ -46,9 +46,11 @@ impl Random {
 /// What does not work in this world, without anybody's bad will.
 struct Trouble {
     outage: (u64, u64),
+    ethereum_full: (u64, u64),
     undone: u64,
     omb_undone: u64,
     fees: (u64, u64),
+    high_price: u128,
     paused: (u64, u64),
     silent: [(u64, u64); 4],
     lost: Vec<usize>,
@@ -67,9 +69,11 @@ impl Trouble {
         let mut maybe = |longest| if r.one_in(2) { r.some_time(longest) } else { none };
         Self {
             outage: maybe(470),
+            ethereum_full: maybe(300),
             fees: maybe(300),
             paused: maybe(3000),
             silent: [maybe(200), maybe(200), maybe(200), maybe(200)],
+            high_price: [95_000_000, 3_000_000_000][r.pick(0, 2) as usize],
             undone: r.pick(0, 200),
             omb_undone: r.pick(0, 200),
             lost: Vec::new(),
@@ -80,7 +84,13 @@ impl Trouble {
         let now = |(from, to): (u64, u64)| (from..to).contains(&minute);
         world.evm.stopped = now(self.outage);
         world.evm.paused = now(self.paused);
-        world.evm.gas_price = if now(self.fees) { 95_000_000 } else { 20_000_000 };
+        world.evm.gas_price = if now(self.fees) {
+            self.high_price
+        } else {
+            20_000_000
+        };
+        world.evm.ethereum_full = now(self.ethereum_full);
+        world.evm.ethereum_price = [1, 3, 7, 2][minute as usize / 50 % 4] * 1_000_000_000;
         if minute == self.undone {
             self.lost = world.evm.undo();
         }
@@ -199,10 +209,12 @@ fn an_honest_buyer_and_a_dishonest_seller() {
         // The dishonest seller works together with the sequencer.
         let ignores = r.one_in(3).then(|| r.pick(5, 300));
         if ignores.is_some() {
-            // Against that, the buyer needs a working node of the EVM chain before the safe deadline.
+            // Against that, the buyer needs a working node of the EVM chain before the safe deadline, and Ethereum.
             trouble.silent[0] = (u64::MAX, u64::MAX);
+            trouble.ethereum_full = (u64::MAX, u64::MAX);
         }
-        // The buyer stays until the refund or `ready` is out for sure, and may be away later.
+        // The buyer stays until the refund or `ready` is in a block for sure, and may be away later. If it takes the
+        // way through Ethereum, the program must be there after a day, to force it in.
         let away = (r.pick(300, 4000), r.pick(0, 1200));
         let mut r = Random(r.next());
         duel.run(0, 130 * HOUR, |age, world, seller| {
@@ -223,7 +235,7 @@ fn an_honest_buyer_and_a_dishonest_seller() {
                 }
             }
             seller.steal(world);
-            !(away.0..away.0 + away.1).contains(&minute)
+            !(away.0..away.0 + away.1).contains(&minute) || world.evm.waits(BUYER)
         });
         let (asset, omb) = duel.change();
         let when = format!("world {seed}: {:?} {asset} {omb}", duel.outcome());

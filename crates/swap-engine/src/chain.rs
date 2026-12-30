@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! What the engine needs to know from the two chains and what it asks them to do.
 //!
-//! The engine has no connection of its own. The tests implement these traits with simulated chains.
+//! The engine has no connection of its own. The crate `swap-nodes` implements these traits with real nodes, and the
+//! tests of this crate do it with simulated chains.
 
 use core::fmt;
 use swap_keys::{EscrowTerms, EvmAddress, JointAccount, JointSpendKey, Role, SpendShare, Word};
@@ -66,11 +67,11 @@ pub struct EvmView {
     /// The newest block that nobody can undo any more, by the rule of this chain. Two independent sources must agree
     /// on it.
     pub fixed: Snapshot,
-    /// Whether this program has seen a new block in the last ten minutes, by its own clock.
-    pub alive: bool,
-    /// The time of the newest block that Ethereum has finalized. `None` if transactions cannot be forced in through
-    /// Ethereum, or if there is no ETH there to pay for that.
-    pub ethereum: Option<u64>,
+    /// Whether this program has seen a new block in the last ten minutes, by its own clock. `None` if that is not
+    /// clear, for example because the program has just started and the newest block is old.
+    pub alive: Option<bool>,
+    /// Ethereum, if transactions can be forced in through it.
+    pub ethereum: Option<EthereumView>,
     /// What one unit of gas costs now.
     pub gas_price: u128,
     /// How much gas the chain adds to each transaction for publishing it on Ethereum. 0 on Ethereum itself.
@@ -88,8 +89,21 @@ pub struct EvmView {
 impl EvmView {
     /// The time in the real world: by the clock of this computer, unless Ethereum shows that it is slow.
     pub(crate) fn real_time(&self, clock: u64) -> u64 {
-        clock.max(self.ethereum.unwrap_or(0))
+        clock.max(self.ethereum.as_ref().map_or(0, |ethereum| ethereum.time))
     }
+}
+
+/// Ethereum, as far as it is a way into the chain of a swap. One account there pays for all swaps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EthereumView {
+    /// The time of the newest block that Ethereum has finalized.
+    pub time: u64,
+    /// What one unit of gas costs there now.
+    pub gas_price: u128,
+    /// The account that pays there: how many transactions it has made.
+    pub nonce: u64,
+    /// The account that pays there: its ETH.
+    pub eth: u128,
 }
 
 /// A transaction that this program can make.
@@ -107,6 +121,19 @@ pub enum Call {
     Refund,
     /// Repeats a payment that failed.
     Payout,
+    /// Sends a payment that failed to another address.
+    PayoutTo(EvmAddress),
+    /// On Ethereum: puts the signed transaction with this hash into the chain's inbox there.
+    Deposit(Word),
+    /// On Ethereum: forces the chain to take it out of the inbox.
+    Force(Word),
+}
+
+impl Call {
+    /// Whether this transaction is one on Ethereum, and not on the chain of the swap.
+    pub(crate) fn is_on_ethereum(&self) -> bool {
+        matches!(self, Self::Deposit(_) | Self::Force(_))
+    }
 }
 
 impl fmt::Display for Call {
@@ -118,6 +145,9 @@ impl fmt::Display for Call {
             Self::Claim => "claim",
             Self::Refund => "refund",
             Self::Payout => "payout",
+            Self::PayoutTo(_) => "payoutTo",
+            Self::Deposit(_) => "sendL2Message",
+            Self::Force(_) => "forceInclusion",
         })
     }
 }
@@ -149,6 +179,30 @@ pub struct Order<'a> {
     pub max_fee: u128,
 }
 
+/// What a transaction needs on Ethereum now, so that it gets into a block of the chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Passage {
+    /// False: put it into the inbox. True: it has been there for long enough, so force it in.
+    pub force: bool,
+    /// The contract to call.
+    pub to: EvmAddress,
+    /// The bytes of the call.
+    pub data: Vec<u8>,
+}
+
+/// A transaction on Ethereum to sign, for the account that pays there.
+#[derive(Clone, Copy, Debug)]
+pub struct EthereumOrder<'a> {
+    /// What it does.
+    pub passage: &'a Passage,
+    /// Its number among the transactions of the account.
+    pub nonce: u64,
+    /// All the gas that it may use.
+    pub gas_limit: u64,
+    /// The highest price for one unit of gas.
+    pub max_fee: u128,
+}
+
 /// A signed transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
@@ -168,9 +222,12 @@ pub struct Chains<'a> {
     pub clock: u64,
 }
 
-/// Where to look on the EVM chain.
+/// Where to look on the EVM chain, and when.
 #[derive(Clone, Copy, Debug)]
 pub struct Place<'a> {
+    /// The time by the clock of this computer. Only by looking again and again can anybody tell whether there are new
+    /// blocks.
+    pub clock: u64,
     /// This side's account.
     pub account: EvmAddress,
     /// The agreed asset.
@@ -193,9 +250,15 @@ pub trait Evm {
     /// the node already knows is no error.
     fn send(&mut self, raw: &[u8]) -> Result<(), NoAnswer>;
 
-    /// Sends the same signed transaction through Ethereum, and forces it in as soon as that is possible. The engine
-    /// repeats this, too, until the transaction is in a block.
-    fn send_through_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer>;
+    /// What this signed transaction needs on Ethereum now. `deposits` are the hashes of all transactions that this side
+    /// has signed to put it into the inbox. `None`: it is there, and nothing can be done for now.
+    fn passage(&mut self, raw: &[u8], deposits: &[Word]) -> Result<Option<Passage>, NoAnswer>;
+
+    /// Signs a transaction on Ethereum and does not send it.
+    fn sign_on_ethereum(&mut self, order: &EthereumOrder<'_>) -> Result<Signed, NoAnswer>;
+
+    /// Sends a signed transaction to Ethereum, like [`Evm::send`].
+    fn send_to_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer>;
 }
 
 // ---------------------------------------------------------------------------------------------- Ombre

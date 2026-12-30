@@ -1,8 +1,9 @@
 # The Ombre Exchange protocol, version 1
 
-This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4,
-`contracts` implements section 5, and `crates/swap-engine` decides everything as sections 6 to 9 say. The engine has no
-connection to a real network yet.
+This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4, and
+`contracts` implements section 5. `crates/swap-engine` decides everything as sections 6 to 9 say, and
+`crates/swap-nodes` connects it to the nodes of both chains. There is no program to start yet, and the contract is on no
+public network.
 
 ## 1. The idea
 
@@ -336,7 +337,12 @@ So it matters who publishes offers:
 4. **Check the OMB payment.** The joint address must hold one output of exactly the agreed amount, with `unlock_time` 0
    and the agreed confirmations. Ombre's nodes do not relay a payment with another `unlock_time`, but a miner can still
    put one into a block, and the buyer could then not spend it for years. Newly mined coins always have another
-   `unlock_time`, so they do not count either. The program computes the joint address itself (section 4).
+   `unlock_time`, so they do not count either. The program computes the joint address itself (section 4). It asks the
+   wallet for everything that has ever arrived there (`transfer_type` is `all`), because the payment still counts when
+   the buyer has collected it. It compares the heights of the wallet and the node, because a wallet shows a payment that
+   Ombre has undone until it has read the new blocks. And the wallet for the joint address remembers no rings. If Ombre
+   undoes a payment that was already collected, and it gets into another block, a wallet that finds its old ring cannot
+   spend it again.
 5. **A failed transaction publishes its secret too.** No claim or refund is sent after its last moment in section 6, and
    none while Arbitrum One makes no blocks, except through Ethereum before the safe deadline. Only a refund before any
    OMB has arrived is always harmless. Once a secret is out, holding back protects nothing any more. Then the program
@@ -344,14 +350,23 @@ So it matters who publishes offers:
 6. **`ready` or refund, never both.** Before T1, the buyer signs only one of the two and stays with it. If Arbitrum One
    stops, a `ready` that is out can get into a block hours later. If the buyer had tried a refund in the meantime, `a`
    would be public, and the seller could take the payment and the OMB.
-7. **Go through Ethereum if necessary.** If a transaction is in no block after 10 minutes, the program sends the same
-   signed transaction to Arbitrum's Delayed Inbox on Ethereum. It does not wait that long if Arbitrum One makes no
-   blocks, or shortly before the safe deadline. After 7,200 blocks there, anybody can force the transaction in. That
-   needs some ETH on Ethereum. The highest fee that the transaction allows must still be enough a day later. Otherwise
-   Arbitrum One drops it.
+7. **Go through Ethereum if necessary.** If a transaction is in no block after 10 minutes, the program also puts the
+   same signed transaction into Arbitrum's Delayed Inbox on Ethereum (section 10). It does not wait that long if
+   Arbitrum One makes no blocks, or shortly before the safe deadline. After 7,200 blocks there, anybody can force the
+   transaction in. **So the program must run again a day later.**
+   - **Who pays.** The two steps need about 90,000 and 140,000 gas on Ethereum. One account there pays for all swaps. A
+     transaction relies on this way only if that account can pay for both gas limits, 1,600,000 gas together, at twice
+     the current price. Without that, the swap relies on Arbitrum One alone.
+   - **Nothing is paid twice.** The transactions on Ethereum are in the journal like all others, so the program finds
+     them again after a restart. Only if a transaction has left the inbox and is in no block half an hour later, it had
+     no effect, and goes in once more.
+   - **The fee must still be enough a day later.** Otherwise Arbitrum One drops the transaction. So `ready`, `claim`,
+     `refund` and the payments allow 1,000 times the current price, as far as the account has that much. The account
+     still pays only the price of the block.
 8. **One transaction at a time.** The program signs every transaction with the account's next number on the chain. So of
    all its transactions that are in no block yet, only one can ever run. Every unfinished swap has an account of its
-   own, so that no swap can hold up another one.
+   own, so that no swap can hold up another one. When a swap is over, the next one can use its account, and the ETH that
+   is left there for fees.
 9. **Ask the chain whose turn it is.** Its clock decides, and it can be behind the real time. So the program calls
    `turn(terms)` before `ready`, `claim` and `refund`, computes the answer itself as well, and does nothing if the two
    differ.
@@ -361,24 +376,34 @@ So it matters who publishes offers:
 11. **Give a claim or refund ample gas, and ask for no estimate.** It succeeds even if the payment inside it fails for
     lack of gas, and a node's estimate is the smallest amount with which it succeeds. The estimate also shows the secret
     to the node. So the program sets a fixed, high limit, plus the part for Ethereum that Arbitrum adds. Gas that is
-    left over costs nothing. If no `PaidOut` came, the program calls `payout`.
-12. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, and have the right
-    block 0. A private chain can imitate all of that, so each release also names a recent block that the node must have.
-13. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
+    left over costs nothing. If no `PaidOut` came, the program calls `payout`. If that keeps failing, because the
+    account cannot receive the payment, the user can name another address, and the program calls `payoutTo`.
+12. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, have the right block
+    0, and not pass on the answers of another node. A private chain can imitate all of that, so each release also names
+    a recent block that the node must have.
+13. **Believe no single source for Arbitrum One.** The program asks two or three independent sources, and nothing counts
+    that only one of them shows: the newest block, the newest final one, everything about the swap in both, what the own
+    account has, and whether there are new blocks at all. It reads all of that at one certain block, named by its hash.
+    With three sources, it goes on even if one of them fails or lies. Every transaction goes to all of them. A source
+    must still know the state of the last final block, which is about 20 minutes old. For Ethereum one source is enough:
+    a false one can close the way in rule 7 or waste the ETH in the account there, and nothing else.
+14. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
     the talks before any key is made.
-14. **Only the expected message.** Every message names the deal, its number and the message before it. The program
+15. **Only the expected message.** Every message names the deal, its number and the message before it. The program
     accepts only the one that it is waiting for, only once, and only from the side with which the talk began. Anything
     else ends the talk, and after the fourth message none is accepted at all. In May 2026, users of a Monero exchange
     lost about 7,000 XMR ([report](https://www.halborn.com/blog/post/explained-the-retoswap-hack-may-2026)), because its
     program let an unexpected message replace the address of a key holder.
-15. **Limit the offers.** Whoever publishes offers sets the largest amount of one swap and the largest number of swaps
+16. **Limit the offers.** Whoever publishes offers sets the largest amount of one swap and the largest number of swaps
     at the same time. The seller's program does not promise the same OMB twice. It makes one OMB payment after the
     other, because two at once could use the same coins.
-16. **Keep secrets off the command line.** `ombred` and `ombre-wallet-rpc` take their login from the variable
-    `RPC_LOGIN`. They tie a login to one TCP connection.
-17. **One profile for each chain.** The chain ID, the factory, the tokens and their habits, all times of section 6, the
-    rule for finality, the gas limits and the reserve for fees are in one place for each EVM chain, and nowhere else in
-    the program.
+17. **Keep secrets off the command line.** `ombred` and `ombre-wallet-rpc` take their login from the variable
+    `RPC_LOGIN`. They tie a login to one TCP connection. The program starts `ombre-wallet-rpc` itself, twice: for the
+    user's wallet, and for the joint addresses. Both get a new random password at every start and listen only on
+    127.0.0.1. They end together with the program, even if that is killed.
+18. **One profile for each chain.** The chain ID, the factory, the tokens and their habits, all times of section 6, the
+    contracts on Ethereum, the gas limits and the reserve for fees are in one place for each EVM chain, and nowhere else
+    in the program.
 
 ## 10. Payments on Arbitrum One (chain ID 42161)
 
@@ -391,6 +416,15 @@ The program accepts these and nothing else. It knows a token by its address, nev
 | USDT (USDT0) | `0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9` | 6 | yes | [USDT0](https://github.com/Everdawn-Labs/usdt0-audit-reports/blob/main/DEPLOYMENTS.md) |
 | DAI | `0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1` | 18 | no | [Sky, formerly Maker](https://github.com/makerdao/arbitrum-dai-bridge#mainnet) |
 | USDS | `0x6491c05A82219b8D1479057361ff1654749b876b` | 18 | not today, but the contract can be changed | [Sky](https://github.com/sky-ecosystem/spells-mainnet/blob/master/src/test/addresses_arbitrum.sol) |
+
+Transactions get into Arbitrum One from Ethereum (chain ID 1) through these contracts
+([Arbitrum](https://docs.arbitrum.io/arbitrum-essentials/reference/contract-addresses)):
+
+| Contract | Address on Ethereum | What the program needs it for |
+| :--- | :--- | :--- |
+| Delayed Inbox | `0x4Dbd4fc535Ac27206064B68FfCf827b0A60BAB3f` | `sendL2Message` with the byte 4 and the signed transaction puts it in |
+| Bridge | `0x8315177aB297bA92A06054cE80a67Ed4DBd7ed3a` | its event `MessageDelivered` has the values that `forceInclusion` wants |
+| Sequencer Inbox | `0x1c479675ad559DC151F6Ec7ed3FbF8ceE79582B6` | `forceInclusion` forces everything in, up to this message |
 
 ## 11. Ombre networks
 
