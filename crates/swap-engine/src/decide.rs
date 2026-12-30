@@ -109,6 +109,10 @@ pub enum Waiting {
     Refund,
     /// For the confirmations of the OMB in this side's own wallet.
     Collecting,
+    /// The contract that opens escrows is not on the chain.
+    Factory,
+    /// The escrow cannot pay: it is empty, or the issuer of the token has frozen it.
+    Frozen,
 }
 
 impl fmt::Display for Waiting {
@@ -133,6 +137,10 @@ impl fmt::Display for Waiting {
             Self::Claim => "for the seller's claim, or for T2",
             Self::Refund => "for the buyer's refund",
             Self::Collecting => "until the OMB are safely in the wallet",
+            Self::Factory => "because the contract that opens escrows is not on the chain",
+            Self::Frozen => {
+                "because the escrow cannot pay: it is empty, or the issuer of the token has frozen it"
+            }
         };
         f.write_str(text)
     }
@@ -322,7 +330,9 @@ impl Situation<'_> {
     /// The payment has been decided. It must also leave the escrow, and both must be final.
     fn settle(&self, outcome: Outcome) -> Next {
         let (latest, fixed) = (&self.evm.latest, &self.evm.fixed);
-        if !latest.paid_out {
+        if !latest.paid_out && latest.balance == 0 {
+            Next::Wait(Waiting::Frozen) // nothing is there that another try could send
+        } else if !latest.paid_out {
             let call = self.record.recipient.map_or(Call::Payout, Call::PayoutTo);
             self.send(call, u64::MAX, u64::MAX)
         } else if fixed.state == latest.state && fixed.paid_out {
@@ -381,6 +391,9 @@ impl Situation<'_> {
             }
         } else if self.now > open_by {
             return Next::Wait(Waiting::Final);
+        }
+        if !evm.fixed.factory {
+            return Next::Wait(Waiting::Factory);
         }
         let directly = |call| Next::Send {
             call,
@@ -490,6 +503,9 @@ impl Situation<'_> {
         if !paid(&evm.fixed) || !paid(&evm.latest) {
             return Next::Wait(Waiting::Final);
         }
+        if !evm.payable {
+            return Next::Wait(Waiting::Frozen);
+        }
         if evm.alive != Some(true) {
             return Next::Wait(Waiting::Chain);
         }
@@ -522,7 +538,10 @@ impl Situation<'_> {
         // nothing.
         let claiming = self.record.has_signed(Call::Claim);
         let in_time = claiming || self.now <= d.seller_last;
-        if claiming || evm.fixed.state == EscrowState::Ready || self.has_passed(d.t1) {
+        // A claim also publishes `b` if the escrow cannot pay. Then the seller would get nothing for the OMB. Without a
+        // claim, the buyer's refund after T2 brings them back.
+        let pays = claiming || (evm.payable && evm.latest.balance >= self.agreed.terms.amount);
+        if pays && (claiming || evm.fixed.state == EscrowState::Ready || self.has_passed(d.t1)) {
             let directly = in_time && evm.alive == Some(true);
             let until = if claiming { d.t2 } else { d.seller_safe };
             let through_ethereum = self.through_ethereum(Call::Claim, d.seller_safe, until);
@@ -536,11 +555,23 @@ impl Situation<'_> {
         }
         Next::Wait(match evm.latest.turn {
             _ if !in_time => Waiting::Refund,
+            _ if !pays => Waiting::Frozen,
             _ if evm.alive != Some(true) => Waiting::Chain,
             Some(Role::Seller) => Waiting::Final,
             _ => Waiting::Ready,
         })
     }
+}
+
+/// Whether this side has taken the payment, and it has not left the escrow. Nobody can undo that any more.
+pub(crate) fn is_unpaid(role: Role, evm: &EvmView) -> bool {
+    let taken = match role {
+        Role::Buyer => EscrowState::Refunded,
+        Role::Seller => EscrowState::Claimed,
+    };
+    [&evm.latest, &evm.fixed]
+        .iter()
+        .all(|snapshot| snapshot.state == taken && !snapshot.paid_out)
 }
 
 /// Whether an account has the ETH for all fees of a swap, with or without the approvals of a token, and on the buyer's

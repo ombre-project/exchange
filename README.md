@@ -14,11 +14,10 @@ that runs on your own computer, not a trading website.
 
 ## Status
 
-In development. **You cannot use it yet.** This version contains the protocol, the library that makes and checks the
-keys, the contract that holds the payment, the engine that decides every step of a swap, and the connection to the nodes
-of both networks. Its tests run whole swaps with real nodes, all on one computer: Ombre's own node and wallet, and
-Foundry's Anvil in place of Arbitrum One and Ethereum. The contract is not on any public network yet. The command line
-follows. Swaps on Ombre's mainnet stay switched off until that network has launched.
+In development. The program is for **test networks only**: Arbitrum Sepolia and Ombre's testnet, where nothing is worth
+anything. So far, all its tests have used private chains on one computer. It cannot swap real money yet. The contract
+that holds the payments is not on Arbitrum One, and swaps on Ombre's mainnet stay switched off until that network has
+launched.
 
 ## How a swap works
 
@@ -54,11 +53,50 @@ A swap takes about an hour when both sides are online. [docs/protocol.md](docs/p
 - **Price changes.** The one who pays with ETH or a stablecoin can still back out for up to 30 hours. If you offer OMB
   for sale, everybody who accepts gets this choice for nothing.
 
+## Try it on the test networks
+
+You need a computer with Linux that can stay on for some hours, and an Ombre node on it: `ombred --testnet` from Ombre's
+commit 3.27 (`a52a68cac`) or later, with all blocks. The next section says what else you need to build the program.
+
+1. Build it:
+
+   ```sh
+   cargo build --locked --release -p ombre-exchange
+   ```
+
+2. Start it. The first time, it only writes its settings:
+
+   ```sh
+   target/release/ombre-exchange --testnet
+   ```
+
+   Read `~/.ombre-exchange/testnet/settings.txt`, and name the place of Ombre's `ombre-wallet-rpc` as `wallet-program`.
+3. Start it again. Choose a password, and write down the 25 words that it shows. They are the key to everything that the
+   program holds.
+4. Now it shows an Ombre address and an account that begins with `0x`. Put there what you want to swap. For the fees,
+   the account needs some ETH on Arbitrum Sepolia, and some on Ethereum's test network Sepolia. Both are free on
+   [many websites](https://docs.arbitrum.io/for-devs/dev-tools-and-resources/chain-info), and so is
+   [Circle's test USDC](https://faucet.circle.com). Or type `mint 100 for 1`, and you have 100 tUSDT.
+5. `status` shows what has arrived, and what is missing. `help` shows all commands.
+
+One of the two people makes offers in `settings.txt`. The other one types `offers` with the address of the first one,
+and takes one of them with `take`. Between two computers, the programs find each other through
+[Tor](https://www.torproject.org), and `settings.txt` says how. For a first try, both can run on one computer, each in a
+folder of its own (`--folder`). The address of the offers is `127.0.0.1` then.
+
+**Keep the program running until the swap is over.** It says until when it must run again if it stops.
+
+**Make a backup.** The keys of a swap are only on your computer, and the 25 words do not bring them back. So name a
+folder on another disk as `backup` in the settings. If your computer breaks during a swap, another one can go on with
+it: `ombre-exchange --testnet restore BACKUP` needs this backup and your words. Never start the old program again after
+that.
+
 ## Build and test
 
 You need [Rust](https://rustup.rs), a C compiler such as GCC or Clang, and [Foundry](https://getfoundry.sh) 1.11.0 for
 the contracts. `rust-toolchain.toml` picks the Rust version and `contracts/foundry.toml` the Solidity compiler. The C
-compiler builds SQLite, which keeps the journal of the swaps, and libsecp256k1, which signs Ethereum transactions.
+compiler builds SQLite, which keeps the journal of the swaps, libsecp256k1, which signs Ethereum transactions, and
+AWS-LC, which encrypts connections to other computers and the backup.
 
 ```sh
 git clone https://git.code.sf.net/p/ombre/exchange ombre-exchange
@@ -73,8 +111,8 @@ forge test
 
 `tests/run-tests.py` runs all of this and repeats the contract tests with the rules of Ethereum's next upgrade. It adds
 the tests with real nodes, a second implementation in Python that checks the same vectors, and a check of the addresses
-with Ombre's own wallet. It needs Python 3.15, and `ombred` and `ombre-wallet-rpc` from Ombre's commit 3.18
-(`9ce153fe7`) or later:
+with Ombre's own wallet. It needs Python 3.15, and `ombred` and `ombre-wallet-rpc` from Ombre's commit 3.27
+(`a52a68cac`) or later:
 
 ```sh
 python3.15 tests/run-tests.py --ombre-bin ~/ombre/build/release/bin
@@ -90,8 +128,11 @@ python3.15 tests/run-tests.py --ombre-bin ~/ombre/build/release/bin
 | `crates/swap-engine/tests` | Its tests with simulated networks: outages, cheaters, and a kill at every moment |
 | `crates/swap-nodes` | The connection to Arbitrum One, Ethereum, and the user's own Ombre node and wallet |
 | `crates/swap-nodes/tests` | Its tests with real nodes: whole swaps, sources that lie, and a kill at every transaction |
+| `crates/ombre-exchange` | The program: settings, commands, offers, the connection to other people, and the backup |
+| `crates/ombre-exchange/tests` | Its tests with whole programs that swap with each other |
 | `contracts/src` | The escrow, its factory and the key check on Ombre's curve, in Solidity |
-| `contracts/test` | Their tests |
+| `contracts/test` | Their tests, and the token tUSDT for the test networks |
+| `contracts/deploy` | The compiled code that everybody can put on a chain |
 | `tests/vectors.txt` | Test vectors that Rust, Solidity and Python check |
 | `tests/reference.py` | The second implementation, in plain Python |
 | `tests/wallet_check.py` | The check with Ombre's own wallet |

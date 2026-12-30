@@ -19,6 +19,7 @@ interface Vm {
     function clearMockedCalls() external;
     function computeCreateAddress(address creator, uint256 nonce) external pure returns (address);
     function deal(address who, uint256 balance) external;
+    function etch(address target, bytes calldata code) external;
     function expectEmit(address emitter) external;
     function expectRevert() external;
     function expectRevert(bytes4 reason) external;

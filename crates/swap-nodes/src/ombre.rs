@@ -10,6 +10,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use swap_engine::*;
 use swap_keys::{JointSpendKey, Word};
+use zeroize::Zeroizing;
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVING_LIMIT: Duration = Duration::from_secs(60);
@@ -19,12 +20,17 @@ const CERTAIN: u64 = 10;
 const FEE_RESERVE: u64 = 100_000_000;
 /// An output that nobody can spend for more blocks than this does not count.
 const FAR_AWAY: u64 = 100;
+/// An output of 0.01 OMB or less stays where it is. A normal fee is about 0.0015 OMB, so it is hardly worth one.
+const DUST: u64 = 10_000_000;
 
 /// The user's own Ombre node and wallets.
 pub struct OmbreNodes {
+    settings: OmbreSettings,
     node: Server,
     /// The user's wallet for swaps.
     own: Wallet,
+    /// Its name and its password, once it is open.
+    own_wallet: Option<(String, Zeroizing<String>)>,
     /// A wallet for a joint address. It is another one for each swap.
     joint: Wallet,
     /// The joint address whose wallet is open, and whether that has the spend key.
@@ -33,6 +39,7 @@ pub struct OmbreNodes {
     spent: BTreeMap<Word, u64>,
     /// The login for the node. A wallet has to be told after it was opened.
     node_login: Option<(String, Value)>,
+    problem: Option<String>,
 }
 
 impl OmbreNodes {
@@ -47,12 +54,15 @@ impl OmbreNodes {
             (login.user.clone(), password)
         });
         Ok(Self {
-            node: Server::new(&url, "/json_rpc", settings.node_login, NODE_TIMEOUT)?,
+            node: Server::new(&url, "/json_rpc", settings.node_login.clone(), NODE_TIMEOUT)?,
+            settings,
             own,
+            own_wallet: None,
             joint,
             open: None,
             spent: BTreeMap::new(),
             node_login: login,
+            problem: None,
         })
     }
 
@@ -67,14 +77,104 @@ impl OmbreNodes {
             }
             sleep(Duration::from_millis(100));
         }
-        prepare(&mut self.own, &self.node, &self.node_login)
+        self.opened(name, password)
+    }
+
+    /// The user's wallet is open now.
+    fn opened(&mut self, name: &str, password: &str) -> Result<(), NoAnswer> {
+        prepare(&mut self.own, &self.node, &self.node_login)?;
+        self.own_wallet = Some((name.into(), password.to_owned().into()));
+        Ok(())
+    }
+
+    /// Starts the wallet programs again if they have ended by themselves. A swap may have to go on for days without the
+    /// user.
+    fn revive(&mut self) -> Result<(), NoAnswer> {
+        if self.joint.is_gone() {
+            self.open = None;
+            self.joint = Wallet::start(&self.settings, "joint", false)?;
+        }
+        if self.own.is_gone() {
+            self.own = Wallet::start(&self.settings, "own", true)?;
+            if let Some((name, password)) = self.own_wallet.clone() {
+                self.open_wallet(&name, &password)?;
+            }
+        }
+        Ok(())
     }
 
     /// Makes a new wallet with this name for the user, and opens it.
     pub fn create_wallet(&mut self, name: &str, password: &str) -> Result<(), NoAnswer> {
         let wallet = json!({"filename": name, "password": password, "language": "English"});
         self.own.call("create_wallet", wallet)?;
-        prepare(&mut self.own, &self.node, &self.node_login)
+        self.opened(name, password)
+    }
+
+    /// Makes the wallet again that belongs to these 25 words, and opens it. It cannot have any OMB before this block.
+    pub fn restore_wallet(
+        &mut self,
+        name: &str,
+        password: &str,
+        words: &str,
+        height: u64,
+    ) -> Result<(), NoAnswer> {
+        let wallet = json!({
+            "filename": name,
+            "password": password,
+            "seed": words,
+            "restore_height": height,
+            "language": "English",
+        });
+        self.own.call("restore_deterministic_wallet", wallet)?;
+        self.opened(name, password)
+    }
+
+    /// The 25 words from which everybody can make the user's wallet again.
+    pub fn words(&mut self) -> Result<Zeroizing<String>, NoAnswer> {
+        self.secret("mnemonic")
+    }
+
+    /// The secret spend key of the user's wallet. All its other keys follow from it.
+    pub fn spend_key(&mut self) -> Result<Zeroizing<Word>, NoAnswer> {
+        Ok(Zeroizing::new(word(&self.secret("spend_key")?)?))
+    }
+
+    fn secret(&mut self, name: &str) -> Result<Zeroizing<String>, NoAnswer> {
+        let mut answer = self.own.call("query_key", json!({"key_type": name}))?;
+        match answer["key"].take() {
+            Value::String(key) => Ok(Zeroizing::new(key)),
+            _ => Err(self.own.error("no key")),
+        }
+    }
+
+    /// How much OMB the user's wallet has, and how much of that it can spend now.
+    pub fn funds(&mut self) -> Result<(u64, u64), NoAnswer> {
+        self.own.call("refresh", json!({}))?;
+        let balance = self.own.call("get_balance", json!({"account_index": 0}))?;
+        Ok((
+            number(&balance, "balance")?,
+            number(&balance, "unlocked_balance")?,
+        ))
+    }
+
+    /// Sends OMB from the user's wallet to somebody: this amount, or everything that can be spent now. Gives the
+    /// transaction IDs.
+    pub fn send_omb(&mut self, to: &str, amount: Option<u64>) -> Result<Vec<Word>, NoAnswer> {
+        self.own.call("refresh", json!({}))?;
+        if let Some(amount) = amount {
+            let transfer = json!({"destinations": [{"address": to, "amount": amount}], "account_index": 0});
+            let sent = self.own.call("transfer", transfer)?;
+            return Ok(vec![word(text(&sent, "tx_hash")?)?]);
+        }
+        let sweep = json!({"address": to, "account_index": 0, "subaddr_indices_all": true});
+        let sent = self.own.call("sweep_all", sweep)?;
+        let hashes = list(&sent, "tx_hash_list").iter().filter_map(Value::as_str);
+        hashes.map(word).collect()
+    }
+
+    /// Why the last look at the node or at a joint address brought nothing. The engine only knows that it did not.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
     }
 
     /// The main address of the user's wallet.
@@ -171,6 +271,7 @@ impl OmbreNodes {
                     coinbase: transaction["type"] == "block",
                     blocks_after: Some(u32::try_from(after).unwrap_or(u32::MAX)),
                 },
+                key_image: output["key_image"].clone(),
                 spent: output["spent"] == true,
                 unlocked: output["unlocked"] == true,
             });
@@ -184,6 +285,7 @@ impl OmbreNodes {
                         coinbase: false,
                         blocks_after: None,
                     },
+                    key_image: Value::Null,
                     spent: false,
                     unlocked: false,
                 });
@@ -196,6 +298,8 @@ impl OmbreNodes {
 /// An output at the joint address.
 struct Output {
     incoming: Incoming,
+    /// What identifies it when it is spent. Only a wallet with the spend key knows that.
+    key_image: Value,
     spent: bool,
     unlocked: bool,
 }
@@ -242,14 +346,22 @@ fn word(digits: &str) -> Result<Word, NoAnswer> {
     crate::abi::word_in(&format!("0x{digits}").into()).ok_or(NoAnswer("Ombre's answer has no hash".into()))
 }
 
-impl Ombre for OmbreNodes {
-    fn node(&mut self) -> Result<OmbreNode, NoAnswer> {
+impl OmbreNodes {
+    fn ask_node(&mut self) -> Result<OmbreNode, NoAnswer> {
         let info = self.node.call("get_info", json!({}))?;
         // A node that has not finished can ask a stranger's node instead.
         if info["was_bootstrap_ever_used"] == true || info["untrusted"] == true {
             return Err(NoAnswer(
                 "the Ombre node passes on the answers of another node".into(),
             ));
+        }
+        // The node knows a chain with more work, but does not follow it, because that would undo too many blocks. Until
+        // it is clear which of the two chains counts, an OMB payment on either of them proves nothing.
+        let refused = number(&info, "refused_height")?;
+        if refused != 0 {
+            return Err(NoAnswer(format!(
+                "the Ombre node refuses a chain with more work, up to height {refused}"
+            )));
         }
         let first = self
             .node
@@ -262,6 +374,27 @@ impl Ombre for OmbreNodes {
         })
     }
 
+    fn look(&mut self, watch: &Watch<'_>) -> Result<Vec<Incoming>, NoAnswer> {
+        self.open(watch, None)?;
+        let height = self.follow()?;
+        let outputs = self.outputs(height)?.into_iter();
+        Ok(outputs.map(|output| output.incoming).collect())
+    }
+
+    /// Remembers why something brought no result.
+    fn note<T>(&mut self, result: Result<T, NoAnswer>) -> Result<T, NoAnswer> {
+        self.problem = result.as_ref().err().map(|error| error.0.clone());
+        result
+    }
+}
+
+impl Ombre for OmbreNodes {
+    /// The engine asks this before everything else, so it is also the moment to look after the wallet programs.
+    fn node(&mut self) -> Result<OmbreNode, NoAnswer> {
+        let result = self.revive().and_then(|()| self.ask_node());
+        self.note(result)
+    }
+
     fn new_address(&mut self) -> Result<String, NoAnswer> {
         let address = self.own.call(
             "create_address",
@@ -272,9 +405,8 @@ impl Ombre for OmbreNodes {
     }
 
     fn balance(&mut self) -> Result<u64, NoAnswer> {
-        self.own.call("refresh", json!({}))?;
-        let balance = self.own.call("get_balance", json!({"account_index": 0}))?;
-        Ok(number(&balance, "unlocked_balance")?.saturating_sub(FEE_RESERVE))
+        let (_, unlocked) = self.funds()?;
+        Ok(unlocked.saturating_sub(FEE_RESERVE))
     }
 
     fn prove_reserve(&mut self, amount: u64, message: &str) -> Result<Reserve, NoAnswer> {
@@ -301,13 +433,8 @@ impl Ombre for OmbreNodes {
     }
 
     fn incoming(&mut self, watch: &Watch<'_>) -> Result<Vec<Incoming>, NoAnswer> {
-        self.open(watch, None)?;
-        let height = self.follow()?;
-        Ok(self
-            .outputs(height)?
-            .into_iter()
-            .map(|output| output.incoming)
-            .collect())
+        let result = self.look(watch);
+        self.note(result)
     }
 
     fn make_payment(&mut self, address: &str, amount: u64) -> Result<Payment, NoAnswer> {
@@ -385,20 +512,20 @@ impl Ombre for OmbreNodes {
         for transaction in list(&sent, "out") {
             swept = swept.saturating_add(number(transaction, "amount")?);
         }
-        // Whoever knows the address can send something small there at any time. That must not keep the swap open.
-        let matters = |amount: u64| amount > swept / 100;
+        // Whoever knows the address can send something small there at any time. That must neither keep the swap open
+        // nor get into the way of the rest. So each output goes on by itself, the largest one first, and what is not
+        // worth it stays.
+        let least = DUST.max(swept / 100);
         let outputs = self.outputs(height)?;
-        let left = |wanted: &dyn Fn(&Output) -> bool| -> u64 {
-            let left = outputs.iter().filter(|output| !output.spent && wanted(output));
-            left.fold(0u64, |sum, output| sum.saturating_add(output.incoming.amount))
-        };
-        if matters(left(&|output| output.unlocked)) {
-            let sweep = json!({"address": to, "account_index": 0, "subaddr_indices_all": true});
-            self.joint.call("sweep_all", sweep)?;
+        let matters = |output: &&Output| !output.spent && output.incoming.amount > least;
+        let now = outputs.iter().filter(matters).filter(|output| output.unlocked);
+        if let Some(output) = now.max_by_key(|output| output.incoming.amount) {
+            let sweep = json!({"address": to, "key_image": output.key_image});
+            self.joint.call("sweep_single", sweep)?;
             return Ok(None);
         }
         let soon = |output: &Output| output.incoming.unlock_time <= height + FAR_AWAY;
-        if !list(&sent, "pending").is_empty() || matters(left(&soon)) {
+        if !list(&sent, "pending").is_empty() || outputs.iter().filter(matters).any(soon) {
             return Ok(None);
         }
         let mut last = None;

@@ -11,14 +11,17 @@ publish.workspace = true
 [dependencies]
 getrandom = "0.4"
 md-5 = { version = "0.11", default-features = false }
+# TLS for sources on other computers. Its keys are safe from quantum computers, too, if the other side can do that.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+# The root certificates that this computer trusts. They get their updates together with the system.
+rustls-native-certs = "0.8"
 # libsecp256k1, the library that Bitcoin and Ethereum's Geth sign with.
 secp256k1 = { version = "0.33", default-features = false, features = ["recovery"] }
 serde_json = "1.0"
 sha3 = { version = "0.11", default-features = false }
 swap-engine = { path = "../swap-engine" }
 swap-keys = { path = "../swap-keys" }
-# Without its features, this is HTTP and nothing else. It gets TLS when a node may be on another computer.
-ureq = { version = "3.6", default-features = false }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [lints]

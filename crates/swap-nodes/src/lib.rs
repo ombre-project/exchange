@@ -3,6 +3,7 @@
 
 mod abi;
 mod book;
+mod errand;
 mod ethereum;
 mod evm;
 mod ombre;
@@ -11,6 +12,7 @@ mod source;
 mod tx;
 mod wallet;
 
+pub use errand::{CREATE2_PROXY, EvmAccount};
 pub use evm::EvmNodes;
 pub use ombre::OmbreNodes;
 pub use rpc::Login;

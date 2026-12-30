@@ -489,10 +489,18 @@ fn the_limits_of_the_user_hold() {
     offer(&mut seller, with(OMB - 1, 20)).unwrap();
     offer(&mut seller, with(OMB, 60)).unwrap();
     offer(&mut seller, with(OMB, 120)).unwrap();
-    let more = "the user wants more confirmations for this amount";
+    let more = "your settings want more confirmations for this amount";
     assert_eq!(not_allowed(offer(&mut seller, with(OMB, 20))), more);
-    let less = "the user does not allow this much OMB in one swap";
+    let less = "your settings do not allow this much OMB in one swap";
     assert_eq!(not_allowed(offer(&mut seller, with(OMB + 1, 120))), less);
+    let least = PROFILE.least_omb;
+    offer(&mut seller, with(least, 20)).unwrap();
+    for amount in [1, least - 1] {
+        assert_eq!(
+            not_allowed(offer(&mut seller, with(amount, 20))),
+            "so little OMB is not worth the fees"
+        );
+    }
     let unknown = "this program does not know this number of confirmations";
     for confirmations in [0, 10, 19, 21, 61, u32::MAX] {
         assert_eq!(
@@ -532,7 +540,7 @@ fn the_limits_of_the_user_hold() {
 #[test]
 fn one_account_is_used_for_one_swap_at_a_time() {
     let mut pair = Pair::new(ETH);
-    let used = "another swap uses this account";
+    let used = "something that is not finished uses the account";
     assert_eq!(not_allowed(offer(&mut pair.seller, trade(ETH))), used);
     assert_eq!(not_allowed(offer(&mut pair.buyer, trade(ETH))), used);
 
@@ -564,7 +572,7 @@ fn one_account_is_used_for_one_swap_at_a_time() {
     seller.restart();
     seller.node.account = [0x51; 20];
     world.borrow_mut().evm.fund([0x51; 20], ONE_ETH, 0);
-    let more = "the user does not allow more swaps at the same time";
+    let more = "your settings do not allow more swaps at the same time";
     assert_eq!(not_allowed(offer(&mut seller, trade(ETH))), more);
     seller.limits.swaps = 2;
     seller.restart();

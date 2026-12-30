@@ -2,8 +2,8 @@
 
 This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4, and
 `contracts` implements section 5. `crates/swap-engine` decides everything as sections 6 to 9 say, and
-`crates/swap-nodes` connects it to the nodes of both chains. There is no program to start yet, and the contract is on no
-public network.
+`crates/swap-nodes` connects it to the nodes of both chains. `crates/ombre-exchange` is the program that people use.
+This version of it works on test networks only.
 
 ## 1. The idea
 
@@ -177,6 +177,13 @@ The contracts are the same on every EVM chain with the Cancun upgrade: assets, a
 terms. The factory needs the precompiled contract for modular exponentiation (EIP-198) and cannot be created on a chain
 where the key check does not work.
 
+**The address of the factory** is the same on every chain: `0x2bECC592A977064D925A902243520D00dBc49340`. It gets there
+through the [deterministic deployment proxy](https://github.com/Arachnid/deterministic-deployment-proxy) at
+`0x4e59b44847b379578588920cA78FbF26c0B4956C`, a contract that is on most chains and does nothing else. The address
+follows from the code in `contracts/deploy/EscrowFactory.hex` and the salt 0 (EIP-1014). So anybody can put the factory
+on a chain, for about 2,540,000 gas, and nobody can put anything else at this address. The program does not look for a
+factory anywhere else. It knows this one on the test networks (section 10), and none on Arbitrum One yet.
+
 With simple test tokens, opening costs 117,000 to 162,000 gas, `ready` 37,000, and a claim or refund 174,000 to 248,000.
 The last figure depends on the secret: each 1 in its binary form adds a step. Ethereum's next upgrade, Glamsterdam,
 makes new storage and new accounts more expensive. It is planned for 26 January 2027, and its rules for contracts are
@@ -253,6 +260,19 @@ Why 8 hours: in January 2022, Arbitrum One was down for about 7 hours
 6. The seller waits until Ethereum has finalized `ready`, and claims with `b`.
 7. The buyer computes the spend key `a + b mod L` and sends the OMB on to the buyer's own wallet.
 
+**The connection.** The maker's program listens on 127.0.0.1 only. Tor makes this port reachable for others under an
+onion address. The taker's program connects through Tor as well, which encrypts everything on the way. So neither side
+learns where the other one is. Each message has its length in front, in 4 bytes, and none is longer than 256 KiB. The
+maker waits 30 seconds for message 1. After that, both programs end the connection if the other side is silent for 3
+minutes.
+
+**The offers.** As soon as somebody connects, the maker sends the list of offers: the byte 1 for this version, the chain
+ID (8 bytes), and 57 bytes for each offer. These are what the maker does (1: buy OMB, 2: sell OMB), the token (20), the
+price (16), the least and the most OMB (8 each) and the confirmations (4). The price is that of one OMB, in units of
+10^-18 of the token. The payment for an amount of OMB is rounded up to the smallest unit of the token, so both programs
+come to the same number, and message 1 names it. If the maker can begin no swap now, the list is empty. The taker sends
+message 1 only if the list still has the offer that the user has chosen.
+
 **The messages.** Each one starts with the byte 1 for this version, its number as one byte, the deal ID, and the
 Keccak-256 hash of the message before it. In the first message, the deal ID and the hash are zeros. Numbers are
 big-endian, except `v` and `w`, which are in Ombre's little-endian bytes. The role is 1 for the buyer and 2 for the
@@ -296,6 +316,8 @@ wallet for swaps, moves only the OMB for sale into it, and never proves everythi
 | The buyer refunds after the OMB arrived | The seller uses `a` to take the OMB back | Each side has its own coins |
 | The buyer disappears after the OMB arrived | The seller claims from T1 | The swap is complete. The buyer can collect the OMB at any later time |
 | The seller misses the last moment for a claim | The buyer refunds from T2 | Each side can take its own coins back. The OMB stays locked until the buyer acts |
+| The issuer freezes the escrow before the OMB are sent | The seller does not send them | The seller has lost nothing. The buyer's payment stays in the escrow until the issuer lets it go |
+| The issuer freezes the escrow before the claim | The seller does not claim. The buyer refunds from T2, which publishes `a` | The seller takes the OMB back. The buyer's payment stays in the escrow until the issuer lets it go |
 | **The buyer is offline from the payment until T1** | A dishonest seller claims at T1, without having paid | **The buyer loses the payment** |
 
 The protocol relies on both chains:
@@ -339,7 +361,9 @@ So it matters who publishes offers:
    put one into a block, and the buyer could then not spend it for years. Newly mined coins always have another
    `unlock_time`, so they do not count either. The program computes the joint address itself (section 4). It asks the
    wallet for everything that has ever arrived there (`transfer_type` is `all`), because the payment still counts when
-   the buyer has collected it. It compares the heights of the wallet and the node, because a wallet shows a payment that
+   the buyer has collected it. Whoever knows the address can also send something small there at any time. So the program
+   sends each output on by itself, the largest one first, and leaves there what is worth less than 0.01 OMB or a
+   hundredth of the rest. It compares the heights of the wallet and the node, because a wallet shows a payment that
    Ombre has undone until it has read the new blocks. And the wallet for the joint address remembers no rings. If Ombre
    undoes a payment that was already collected, and it gets into another block, a wallet that finds its old ring cannot
    spend it again.
@@ -353,7 +377,8 @@ So it matters who publishes offers:
 7. **Go through Ethereum if necessary.** If a transaction is in no block after 10 minutes, the program also puts the
    same signed transaction into Arbitrum's Delayed Inbox on Ethereum (section 10). It does not wait that long if
    Arbitrum One makes no blocks, or shortly before the safe deadline. After 7,200 blocks there, anybody can force the
-   transaction in. **So the program must run again a day later.**
+   transaction in. **So the program must run again a day later.** Its Ethereum node tries that call first, without
+   sending it. If it would still fail, the program waits, and does not pay for nothing.
    - **Who pays.** The two steps need about 90,000 and 140,000 gas on Ethereum. One account there pays for all swaps. A
      transaction relies on this way only if that account can pay for both gas limits, 1,600,000 gas together, at twice
      the current price. Without that, the swap relies on Arbitrum One alone.
@@ -380,13 +405,18 @@ So it matters who publishes offers:
     account cannot receive the payment, the user can name another address, and the program calls `payoutTo`.
 12. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, have the right block
     0, and not pass on the answers of another node. A private chain can imitate all of that, so each release also names
-    a recent block that the node must have.
+    a recent block that the node must have. The node must also not refuse a chain with more work: `refused_height` in
+    `get_info` must be 0. Since commit 3.22, Ombre's nodes do not follow another chain if that would undo too many
+    blocks. As long as two such chains exist, a payment on either of them proves nothing. So no swap begins then, no OMB
+    are sent, and no payment counts.
 13. **Believe no single source for Arbitrum One.** The program asks two or three independent sources, and nothing counts
     that only one of them shows: the newest block, the newest final one, everything about the swap in both, what the own
     account has, and whether there are new blocks at all. It reads all of that at one certain block, named by its hash.
     With three sources, it goes on even if one of them fails or lies. Every transaction goes to all of them. A source
     must still know the state of the last final block, which is about 20 minutes old. For Ethereum one source is enough:
-    a false one can close the way in rule 7 or waste the ETH in the account there, and nothing else.
+    a false one can close the way in rule 7 or waste the ETH in the account there, and nothing else. Everything goes
+    through TLS, with the root certificates of the computer, unless the source runs on the same computer. Two paths on
+    one server are one source, and no message shows a path, because it can contain a key of the user.
 14. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
     the talks before any key is made.
 15. **Only the expected message.** Every message names the deal, its number and the message before it. The program
@@ -401,7 +431,20 @@ So it matters who publishes offers:
     `RPC_LOGIN`. They tie a login to one TCP connection. The program starts `ombre-wallet-rpc` itself, twice: for the
     user's wallet, and for the joint addresses. Both get a new random password at every start and listen only on
     127.0.0.1. They end together with the program, even if that is killed.
-18. **One profile for each chain.** The chain ID, the factory, the tokens and their habits, all times of section 6, the
+18. **Never claim from an escrow that cannot pay.** A claim publishes `b` even if the payment inside it fails. So the
+    seller sends the OMB, and later the claim, only if the escrow holds the payment and the token lets it go at that
+    moment. To find out, the sources try a payment from the escrow to an address that belongs to nobody. That needs no
+    secret, and nothing is sent. Here too, two sources must say that it works. If the issuer has frozen the token, the
+    seller waits. After T2, the buyer's refund brings the OMB back.
+19. **Give up only what nobody can take.** If a payment never leaves the escrow after the claim or refund, the user can
+    give the swap up. That frees the account. If the token moves again, the user can take the swap up again.
+20. **Everything else waits for the swaps.** The user can send ETH and tokens from the accounts, but not from one that a
+    swap is using. The ETH on Ethereum can leave only while there is no swap at all. Each of these errands is one
+    transaction, and it is in the journal before it is sent, so that nothing is sent twice.
+21. **Copy the journal before anything leaves the program.** If the user has named a folder for a backup (section 11),
+    every entry is there before the message or transaction goes out that depends on it. While the backup does not work,
+    no new swap begins, and a swap in which this side has paid nothing ends. All others go on.
+22. **One profile for each chain.** The chain ID, the factory, the tokens and their habits, all times of section 6, the
     contracts on Ethereum, the gas limits and the reserve for fees are in one place for each EVM chain, and nowhere else
     in the program.
 
@@ -426,7 +469,58 @@ Transactions get into Arbitrum One from Ethereum (chain ID 1) through these cont
 | Bridge | `0x8315177aB297bA92A06054cE80a67Ed4DBd7ed3a` | its event `MessageDelivered` has the values that `forceInclusion` wants |
 | Sequencer Inbox | `0x1c479675ad559DC151F6Ec7ed3FbF8ceE79582B6` | `forceInclusion` forces everything in, up to this message |
 
-## 11. Ombre networks
+### The test network: Arbitrum Sepolia (chain ID 421614)
+
+Here, the program swaps with Ombre's testnet, and nothing is worth anything. The rules and all times are those of
+Arbitrum One.
+
+| | Address | Decimals | Where it comes from |
+| :--- | :--- | ---: | :--- |
+| ETH | none | 18 | free on many websites (faucets) |
+| USDC | `0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d` | 6 | [Circle](https://developers.circle.com/stablecoins/usdc-contract-addresses), free at its faucet |
+| tUSDT | `0xe941187eA6215d71F0B55E17B6592Cc8e319EBC9` | 6 | `contracts/test/TestUsdt.sol`. Everybody can make as much of it as they want |
+
+tUSDT stands for USDT and behaves like the one on Ethereum: `transfer` returns nothing, and an approval can only change
+from or to 0. It gets to its address in the same way as the factory (section 5).
+
+The ways in from Ethereum's test network Sepolia (chain ID 11155111) are the Delayed Inbox
+`0xaAe29B0366299461418F5324a79Afc425BE5ae21`, the Bridge `0x38f918D0E9F1b721EDaA41302E399fa1B79333a9` and the Sequencer
+Inbox `0x6c97864CE4bEf387dE0b3310A44230f7E3F1be0D`
+([Arbitrum](https://docs.arbitrum.io/arbitrum-essentials/reference/contract-addresses)). They wait for 7,200 blocks,
+too.
+
+## 11. Keys and backup
+
+The program has an Ombre wallet of its own. The 25 words of this wallet are the only secret that the user has to write
+down. Two kinds of keys follow from its secret spend key `k`, the 32 bytes as Ombre writes them:
+
+- the secret key of account number `n` on the EVM chains is the Keccak-256 hash of the words
+  `Ombre Exchange v1 account`, `k` and `n`. Account 1 also pays on Ethereum;
+- the key of the backup is the Keccak-256 hash of the words `Ombre Exchange v1 backup` and `k`.
+
+Nobody can compute `k`, or one of these keys from another one.
+
+The secrets of a swap are random, and they are only in the journal. So the words alone do not save a swap that is going
+on. **The backup** is a copy of the journal on another disk, and the words can read it. It begins with the line of text
+`Ombre Exchange backup 1, from block N`. The wallet cannot have any OMB before block N, so nobody who restores it has to
+read older blocks. Then comes one record for each entry of the journal:
+
+| Content | Bytes |
+| :--- | ---: |
+| The length of the rest | 4 |
+| Random bytes | 12 |
+| The entry, encrypted with ChaCha20-Poly1305 (RFC 8439). The first line of the file, with its line end, and the number of the entry (8 bytes, from 0 on) are part of the check | 16 more than the entry |
+
+An entry is the number of the swap (4 bytes), the time in seconds since 1970 (8), and then two parts with the length in
+front, in 8 bytes: what kind of entry it is, and its content. Numbers are big-endian. Nobody without the words can read
+an entry, change it, or take one out of the middle. Only the last ones can be missing, so the program says how old the
+newest one is when it restores a backup.
+
+**An old copy is dangerous.** The program that knows only a part of what has happened can publish a secret at the wrong
+moment, or pay twice. So it does not start if its backup knows more than its journal. And two programs must never go on
+with the same swaps: whoever restores a backup must not use the old folder again.
+
+## 12. Ombre networks
 
 Block 0 and the first byte of an address follow from `src/cryptonote_config.h` in Ombre's source. `nettype` is what a
 node reports in `get_info`.

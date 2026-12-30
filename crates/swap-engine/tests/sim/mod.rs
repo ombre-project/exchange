@@ -37,12 +37,14 @@ pub const PROFILE: ChainProfile = ChainProfile {
             address: ETH,
             decimals: 18,
             approve_from_zero: false,
+            for_tests: false,
         },
         Asset {
             name: "Test",
             address: TOKEN,
             decimals: 6,
             approve_from_zero: true,
+            for_tests: true,
         },
     ],
     ..ChainProfile::ARBITRUM_ONE
@@ -78,6 +80,8 @@ pub fn least_fees(role: Role, asset: EvmAddress) -> u128 {
 
 pub struct World {
     pub time: u64,
+    /// The heights of Ombre at which two programs have talked.
+    pub talks: Vec<u64>,
     pub evm: EvmChain,
     pub ombre: OmbreChain,
 }
@@ -88,9 +92,11 @@ impl World {
     pub fn new() -> Shared {
         let mut world = Self {
             time: START,
+            talks: Vec::new(),
             evm: EvmChain::new(START),
             ombre: OmbreChain::new(START),
         };
+        world.talks.push(world.ombre.height);
         for (account, wallet) in [(BUYER, "buyer"), (SELLER, "seller")] {
             world.evm.fund(account, ONE_ETH, 10 * PRICE);
             let eth = ONE_ETH / 10;
@@ -141,12 +147,32 @@ pub struct Killer {
     pub calls: Rc<Cell<u32>>,
     /// Everything that the program has done, each thing once.
     pub deeds: Rc<RefCell<HashSet<Deed>>>,
+    /// A copy of the journal somewhere else. It gets the new entries only after each call of the engine.
+    pub copy: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 struct Killed;
 
 impl Killer {
+    /// The program does something that others can see. Even the copy of the journal must know it already.
     fn deed(&self, what: Deed) {
+        let copy = self.copy.borrow();
+        let known = match &what {
+            Deed::Send(raw) | Deed::SendToEthereum(raw) => {
+                let end = [&(raw.len() as u64).to_be_bytes(), &raw[..]].concat();
+                copy.iter().any(|entry| entry.ends_with(&end))
+            }
+            Deed::SendOmb(txid) => {
+                let made = copy
+                    .iter()
+                    .find(|entry| entry.windows(32).any(|part| part == txid));
+                // The number of the swap is in front of each entry.
+                let out = |entry: &&Vec<u8>| entry[..4] == made.unwrap()[..4] && has(entry, b"payment out");
+                made.is_some() && copy.iter().any(|entry| out(&entry))
+            }
+            Deed::Collect => true, // both chains show everything that this needs
+        };
+        assert!(known, "done before the copy of the journal has it: {what:?}");
         self.deeds.borrow_mut().insert(what);
     }
 
@@ -169,6 +195,10 @@ impl Killer {
         self.moment();
         result
     }
+}
+
+fn has(entry: &[u8], text: &[u8]) -> bool {
+    entry.windows(text.len()).any(|part| part == text)
 }
 
 /// The nodes and wallets of one side.
@@ -247,6 +277,7 @@ impl Evm for Node {
             secret: order.secret.map(|secret| *secret.to_evm_word()),
             gas_limit: order.gas_limit,
             max_fee: order.max_fee,
+            errand: None,
         };
         self.evm(|evm| {
             evm.txs.push(tx);
@@ -282,6 +313,33 @@ impl Evm for Node {
     fn send_to_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
         self.killer.deed(Deed::SendToEthereum(raw.into()));
         self.evm(|evm| evm.send_to_ethereum(raw))
+    }
+
+    fn account(&mut self, account: &EvmAddress, on_ethereum: bool) -> Result<AccountView, NoAnswer> {
+        self.evm(|evm| evm.account(account, on_ethereum))
+    }
+
+    fn errand_gas(&mut self, errand: &Errand) -> Result<u64, NoAnswer> {
+        if matches!(&errand.task, Task::Create { code } if code.is_empty()) {
+            return Err(NoAnswer("this would create nothing".into()));
+        }
+        self.evm(|_| 400_000)
+    }
+
+    fn sign_errand(&mut self, order: &ErrandOrder<'_>) -> Result<Signed, NoAnswer> {
+        self.evm(|evm| {
+            let raw = evm.sign_errand(order);
+            Signed {
+                hash: message_hash(&raw),
+                raw,
+            }
+        })
+    }
+
+    fn errand_worked(&mut self, errand: &Errand, transactions: &[Word]) -> Result<bool, NoAnswer> {
+        assert!(!transactions.is_empty());
+        let account = |evm: &EvmChain| evm.latest.accounts.get(&errand.account).cloned();
+        self.evm(|evm| !account(evm).is_some_and(|account| account.frozen))
     }
 }
 
@@ -326,7 +384,8 @@ impl Ombre for Node {
 
     fn incoming(&mut self, watch: &Watch<'_>) -> Result<Vec<Incoming>, NoAnswer> {
         assert_eq!(watch.joint.address(Network::Regtest), watch.address);
-        assert_eq!(watch.from_height, 900, "100 blocks before the talk");
+        let talked_at = watch.from_height + 100;
+        assert!(self.world.borrow().talks.contains(&talked_at), "{talked_at}");
         self.ombre(|ombre| ombre.incoming(watch.address))
     }
 
@@ -369,6 +428,12 @@ pub fn reserve(shown: u64, message: &str) -> Reserve {
         address: format!("shows-{shown}"),
         proof,
     }
+}
+
+fn copy(engine: &Engine, killer: &Killer) {
+    let mut copy = killer.copy.borrow_mut();
+    let new = engine.journal().entries(copy.len()).unwrap();
+    copy.extend(new);
 }
 
 /// One side with the real engine.
@@ -438,11 +503,13 @@ impl Program {
     pub fn restart(&mut self) {
         let journal = self.engine.take().unwrap().into_journal();
         let engine = Engine::open(journal, self.profile, self.limits.clone(), self.clock()).unwrap();
-        let records = || (1..).map_while(|number| engine.swap(SwapId(number)));
+        let records = || engine.all().into_iter().filter_map(|id| engine.swap(id));
+        let errands = || engine.all().into_iter().filter_map(|id| engine.errand(id));
         for deed in self.node.killer.deeds.borrow().iter() {
             let saved = match deed {
                 Deed::Send(raw) | Deed::SendToEthereum(raw) => records()
                     .flat_map(|record| record.transactions())
+                    .chain(errands().flat_map(|errand| errand.transactions()))
                     .any(|tx| tx.raw == *raw),
                 Deed::SendOmb(txid) => records().any(|record| record.omb_payment() == Some(*txid)),
                 Deed::Collect => true, // both chains show everything that this needs
@@ -451,11 +518,19 @@ impl Program {
         }
         self.engine = Some(engine);
         self.node.since.set(self.node.world.borrow().time);
+        self.copy();
+    }
+
+    /// Copies the new entries of the journal.
+    pub fn copy(&mut self) {
+        copy(self.engine.as_ref().unwrap(), &self.node.killer);
     }
 
     /// Lets the program do everything that it can do now. If it is killed, it starts again at the next call.
     pub fn work(&mut self) {
         let mut saved = 0;
+        self.copy();
+        let killer = self.node.killer.clone();
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.with(|engine, chains| {
                 let mut last = Vec::new();
@@ -463,6 +538,7 @@ impl Program {
                     let mut steps = 0;
                     let step = loop {
                         let step = engine.step(id, chains).unwrap();
+                        copy(engine, &killer);
                         steps += 1;
                         assert!(steps < 30, "the engine does not come to rest: {step:?}");
                         if step != Step::Moved {
@@ -533,6 +609,8 @@ pub fn talk(maker: &mut Program, taker: &mut Program, taker_role: Role, trade: T
     let (mut talk, first) = taker
         .with(|e, c| e.take(taker_role, taker_account, trade, c))
         .unwrap();
+    let height = maker.node.world.borrow().ombre.height;
+    maker.node.world.borrow_mut().talks.push(height);
     let mut for_maker = vec![first];
     let mut found = [None, None];
     while !for_maker.is_empty() {

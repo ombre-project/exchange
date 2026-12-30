@@ -141,6 +141,72 @@ fn the_payments_are_those_of_section_10() {
     assert_eq!((profile.network, profile.factory), (Network::Mainnet, None));
 }
 
+#[test]
+fn the_test_network_is_that_of_section_10() {
+    let (real, test) = (ChainProfile::ARBITRUM_ONE, ChainProfile::ARBITRUM_SEPOLIA);
+    let rows = table("| | Address | Decimals | Where it comes from |");
+    assert_eq!(rows.len(), test.assets.len());
+    for (row, asset) in rows.iter().zip(test.assets) {
+        let address = match row[1] {
+            "none" => vec![0; 20],
+            address => from_hex(address.trim_matches('`')),
+        };
+        assert_eq!((row[0], address), (asset.name, asset.address.to_vec()));
+        assert_eq!(row[2], asset.decimals.to_string());
+        // The one that everybody can make behaves like USDT on Ethereum.
+        assert_eq!(asset.for_tests, asset.name == "tUSDT");
+        assert_eq!(asset.approve_from_zero, asset.for_tests);
+    }
+    let inbox = test.inbox.unwrap();
+    let document = DOCUMENT.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        format!("The test network: {} (chain ID {})", test.name, test.chain_id),
+        format!("Ethereum's test network Sepolia (chain ID {})", inbox.ethereum),
+    ] {
+        assert!(document.contains(&text), "{text}");
+    }
+    for (name, address) in [
+        ("the Delayed Inbox", inbox.inbox),
+        ("the Bridge", inbox.bridge),
+        ("the Sequencer Inbox", inbox.sequencer_inbox),
+        (
+            "The address of the factory** is the same on every chain:",
+            test.factory.unwrap(),
+        ),
+    ] {
+        let start = document.find(&format!("{name} `0x"));
+        let start = start.unwrap_or_else(|| panic!("no address of {name}")) + name.len() + 2;
+        assert_eq!(from_hex(&document[start..start + 42]), address, "{name}");
+    }
+    assert_eq!(test.network, Network::Testnet);
+    // The rules and all times are those of Arbitrum One.
+    let same = ChainProfile {
+        name: real.name,
+        chain_id: real.chain_id,
+        network: real.network,
+        factory: real.factory,
+        inbox: real.inbox,
+        assets: real.assets,
+        ..test
+    };
+    assert!(same == real);
+    // The private chains only have other numbers.
+    let private = ChainProfile::PRIVATE;
+    assert_eq!(private.network, Network::Regtest);
+    let numbers = (private.chain_id, private.inbox.unwrap().ethereum);
+    assert_eq!(numbers, (31_337, 31_338));
+    let mut inbox = private.inbox;
+    inbox.as_mut().unwrap().ethereum = 11_155_111;
+    let same = ChainProfile {
+        name: test.name,
+        chain_id: test.chain_id,
+        network: test.network,
+        inbox,
+        ..private
+    };
+    assert!(same == test && private.name != test.name);
+}
+
 /// A number with a comma in front of every three digits.
 fn with_commas(number: u64) -> String {
     let digits = number.to_string();

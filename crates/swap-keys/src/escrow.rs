@@ -68,9 +68,17 @@ impl EscrowTerms {
     }
 }
 
-/// The first contract that the factory creates, in its own constructor (CREATE with nonce 1).
-fn implementation(factory: &EvmAddress) -> EvmAddress {
+/// Where `IMPLEMENTATION()` of a factory is: the first contract that it creates, in its own constructor (CREATE with
+/// nonce 1).
+pub fn implementation(factory: &EvmAddress) -> EvmAddress {
     last_20_bytes(&hash(&[&[0xd6, 0x94], factory, &[1]]))
+}
+
+/// Where the deterministic deployment proxy (<https://github.com/Arachnid/deterministic-deployment-proxy>) puts the
+/// contract that this code creates, with the salt 0. So everybody can create the same contract at the same address, on
+/// every chain that has the proxy, and nobody can put anything else there.
+pub fn deployed(proxy: &EvmAddress, code: &[u8]) -> EvmAddress {
+    last_20_bytes(&hash(&[&[0xff], proxy, &[0; 32], &hash(&[code])]))
 }
 
 fn hash(parts: &[&[u8]]) -> Word {

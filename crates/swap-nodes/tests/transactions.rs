@@ -193,11 +193,15 @@ fn what_does_not_fit_is_not_signed() {
         (order(Call::Claim, chain_id, account, None), "without its secret"),
         (
             order(Call::Deposit([0; 32]), chain_id, account, None),
-            "belongs on Ethereum",
+            "no transaction of a swap on this chain",
         ),
         (
             order(Call::Force([0; 32]), chain_id, account, None),
-            "belongs on Ethereum",
+            "no transaction of a swap on this chain",
+        ),
+        (
+            order(Call::Errand, chain_id, account, None),
+            "no transaction of a swap on this chain",
         ),
     ] {
         let error = nodes.sign(&wrong).unwrap_err();
@@ -211,7 +215,7 @@ fn what_does_not_fit_is_not_signed() {
 }
 
 #[test]
-fn a_chain_needs_two_different_sources_on_this_computer() {
+fn a_chain_needs_two_different_sources() {
     let new = |sources: &[&str]| {
         let nodes = EvmNodes::new(ChainProfile::ARBITRUM_ONE, sources, Accounts::default());
         nodes.map(drop).map_err(|error| error.0)
@@ -223,7 +227,9 @@ fn a_chain_needs_two_different_sources_on_this_computer() {
         &[good],
         &[good, good],
         &[good, "http://127.0.0.1:8545/"],
+        &[good, "http://127.0.0.1:8545/path"],
         &[good, NOWHERE[0], good],
+        &["https://example.com/key", "https://example.com/another-key"],
     ] {
         assert!(
             new(sources).unwrap_err().contains("two different sources"),
@@ -233,7 +239,6 @@ fn a_chain_needs_two_different_sources_on_this_computer() {
     for wrong in [
         "",
         "http://localhost:8545",
-        "https://127.0.0.1:8545",
         "http://127.0.0.1",
         "http://127.0.0.1:",
         "http://127.0.0.1:0",
@@ -245,13 +250,15 @@ fn a_chain_needs_two_different_sources_on_this_computer() {
         "http://127.0.0.1:80.example.com",
         "http://127.0.0.1.example.com:80",
         "http://example.com@127.0.0.1:80",
-        "http://127.0.0.1:80?x",
         "http://127.0.0.1:80#x",
         " http://127.0.0.1:80",
         "ws://127.0.0.1:80",
     ] {
         let error = new(&[good, wrong]).unwrap_err();
-        assert!(error.contains("only http://127.0.0.1:PORT"), "{wrong}: {error}");
+        assert!(
+            error.contains("only https://HOST and http://127.0.0.1:PORT"),
+            "{wrong}: {error}"
+        );
     }
     // Without the contracts on Ethereum, there is no way through it.
     let base = ChainProfile {

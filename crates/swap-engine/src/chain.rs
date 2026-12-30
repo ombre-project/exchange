@@ -4,6 +4,7 @@
 //! The engine has no connection of its own. The crate `swap-nodes` implements these traits with real nodes, and the
 //! tests of this crate do it with simulated chains.
 
+use crate::errand::Errand;
 use core::fmt;
 use swap_keys::{EscrowTerms, EvmAddress, JointAccount, JointSpendKey, Role, SpendShare, Word};
 
@@ -55,6 +56,8 @@ pub struct Snapshot {
     pub secret: Option<Word>,
     /// Whether there was an event `PaidOut`.
     pub paid_out: bool,
+    /// Whether the factory is there. ETH that somebody sends to an address without a contract is lost.
+    pub factory: bool,
 }
 
 /// Everything about one swap on the EVM chain.
@@ -84,6 +87,9 @@ pub struct EvmView {
     pub asset: u128,
     /// How much of the agreed token the factory may take from this side's account.
     pub allowance: u128,
+    /// False if the token does not let the escrow pay anybody now, because its issuer has frozen it. This matters only
+    /// to the seller of an open escrow. For everybody else it is always true.
+    pub payable: bool,
 }
 
 impl EvmView {
@@ -104,6 +110,19 @@ pub struct EthereumView {
     pub nonce: u64,
     /// The account that pays there: its ETH.
     pub eth: u128,
+}
+
+/// One account of the user, for an errand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountView {
+    /// How many transactions it has made.
+    pub nonce: u64,
+    /// The same in the newest block that nobody can undo any more.
+    pub final_nonce: u64,
+    /// Its ETH.
+    pub eth: u128,
+    /// What one unit of gas costs now.
+    pub gas_price: u128,
 }
 
 /// A transaction that this program can make.
@@ -127,6 +146,8 @@ pub enum Call {
     Deposit(Word),
     /// On Ethereum: forces the chain to take it out of the inbox.
     Force(Word),
+    /// What the user wants to do apart from the swaps.
+    Errand,
 }
 
 impl Call {
@@ -148,6 +169,7 @@ impl fmt::Display for Call {
             Self::PayoutTo(_) => "payoutTo",
             Self::Deposit(_) => "sendL2Message",
             Self::Force(_) => "forceInclusion",
+            Self::Errand => "errand",
         })
     }
 }
@@ -195,6 +217,21 @@ pub struct Passage {
 pub struct EthereumOrder<'a> {
     /// What it does.
     pub passage: &'a Passage,
+    /// Its number among the transactions of the account.
+    pub nonce: u64,
+    /// All the gas that it may use.
+    pub gas_limit: u64,
+    /// The highest price for one unit of gas.
+    pub max_fee: u128,
+}
+
+/// The transaction of an errand to sign.
+#[derive(Clone, Copy, Debug)]
+pub struct ErrandOrder<'a> {
+    /// What it does.
+    pub errand: &'a Errand,
+    /// The ETH that goes with it.
+    pub eth: u128,
     /// Its number among the transactions of the account.
     pub nonce: u64,
     /// All the gas that it may use.
@@ -259,6 +296,19 @@ pub trait Evm {
 
     /// Sends a signed transaction to Ethereum, like [`Evm::send`].
     fn send_to_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer>;
+
+    /// Reads an account of the user.
+    fn account(&mut self, account: &EvmAddress, on_ethereum: bool) -> Result<AccountView, NoAnswer>;
+
+    /// All the gas that an errand may use, a good deal more than it needs now. The error says why it would not work.
+    fn errand_gas(&mut self, errand: &Errand) -> Result<u64, NoAnswer>;
+
+    /// Signs the transaction of an errand and does not send it.
+    fn sign_errand(&mut self, order: &ErrandOrder<'_>) -> Result<Signed, NoAnswer>;
+
+    /// Whether an errand has worked. One of these transactions is in a final block, unless another program has used the
+    /// same account.
+    fn errand_worked(&mut self, errand: &Errand, transactions: &[Word]) -> Result<bool, NoAnswer>;
 }
 
 // ---------------------------------------------------------------------------------------------- Ombre

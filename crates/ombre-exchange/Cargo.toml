@@ -1,0 +1,28 @@
+[package]
+name = "ombre-exchange"
+description = "Swaps OMB for ETH, USDC, USDT, DAI or USDS directly with another person"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The same library does TLS in swap-nodes. Here it encrypts the backup.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+getrandom = "0.4"
+sha3 = { version = "0.11", default-features = false }
+swap-engine = { path = "../swap-engine" }
+swap-keys = { path = "../swap-keys" }
+swap-nodes = { path = "../swap-nodes" }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+# For the tests with real nodes, which they share with swap-nodes
+[dev-dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+serde_json = "1.0"
+ureq = { version = "3.6", default-features = false }
+
+[lints]
+workspace = true

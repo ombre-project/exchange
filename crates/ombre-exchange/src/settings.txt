@@ -1,0 +1,47 @@
+# Settings of Ombre Exchange. A line that begins with # is only a comment.
+
+# Your own Ombre node on this computer. It must run with the option --testnet, and have all blocks.
+ombred-port = 29744
+# If ombred was started with --rpc-login:
+#ombred-login = name:password
+
+# Ombre's wallet program. Ombre Exchange starts it by itself.
+wallet-program = ombre-wallet-rpc
+
+# Two or three servers that know Arbitrum Sepolia. They should belong to different people, because nothing counts that
+# only one of them says. With three, one of them can fail. The command status shows whether they work. If one does not,
+# there are others: https://docs.arbitrum.io/build-decentralized-apps/reference/node-providers
+source = https://sepolia-rollup.arbitrum.io/rpc
+source = https://arbitrum-sepolia-rpc.publicnode.com
+source = https://arbitrum-sepolia.api.onfinality.io/public
+
+# One server that knows Ethereum's test network Sepolia. If Arbitrum stops, everything goes through Ethereum.
+ethereum-source = https://ethereum-sepolia-rpc.publicnode.com
+
+# A folder on another disk, for example a USB stick. The keys of a swap are only on this computer. If its disk breaks
+# during a swap, you lose what you have paid. With a backup, you can go on with another disk or computer.
+#backup = /media/stick
+
+# How much OMB one swap may have, and how many swaps you allow at the same time. Each one has an account of its own.
+most-omb = 100
+swaps = 1
+# While few people mine Ombre, its last blocks are easy to rewrite. So more confirmations are better for larger
+# amounts. Their number can be 20, 60 or 120.
+#confirmations = 60 from 50 OMB
+
+# What you offer to others. Without any offer, nobody can connect to this program.
+#offer = sell 1 to 40 OMB at 0.05 USDC
+#offer = buy 1 to 40 OMB at 0.045 USDC
+
+# Where your offers are. This program only listens on this computer (127.0.0.1). Tor makes the port reachable for
+# others, with these two lines in /etc/tor/torrc:
+#     HiddenServiceDir /var/lib/tor/ombre-exchange/
+#     HiddenServicePort 28750 127.0.0.1:28750
+# After a restart of Tor, your address is in /var/lib/tor/ombre-exchange/hostname.
+listen = 28750
+
+# The port at which Tor waits for programs on this computer. It leads to the offers of others.
+tor = 9050
+
+# How many seconds this program waits between two looks at the networks.
+pause = 20

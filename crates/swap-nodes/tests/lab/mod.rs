@@ -11,8 +11,11 @@ pub mod evm;
 pub mod ombre;
 pub mod world;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -156,15 +159,47 @@ pub struct Relay {
     pub asked: Arc<Mutex<Vec<String>>>,
 }
 
+/// A connection, with or without TLS.
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
 impl Relay {
     pub fn new(to: Rpc) -> Self {
+        Self::with(to, "http", |stream| Box::new(stream))
+    }
+
+    /// The same behind TLS. Whoever trusts `src/rpc/certificates/root.pem` can use it.
+    pub fn with_tls(to: Rpc) -> Self {
+        let certificate =
+            CertificateDer::from_pem_slice(include_bytes!("../../src/rpc/certificates/good.pem"));
+        // The key for the tests is no secret: 32 times the same byte, after the head that says what kind of key it is.
+        let head = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
+        let key = PrivatePkcs8KeyDer::from([&head[..], &[2; 32]].concat());
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate.unwrap()], key.into());
+        let config = Arc::new(config.unwrap());
+        Self::with(to, "https", move |stream| {
+            let connection = ServerConnection::new(config.clone()).unwrap();
+            Box::new(StreamOwned::new(connection, stream))
+        })
+    }
+
+    fn with(
+        to: Rpc,
+        scheme: &str,
+        wrap: impl Fn(TcpStream) -> Box<dyn Stream> + Clone + Send + 'static,
+    ) -> Self {
         let port = free_port();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
         let gate: Arc<Mutex<Gate>> = Arc::new(Mutex::new(Box::new(|_, _| true)));
         let rule: Arc<Mutex<Rule>> = Arc::new(Mutex::new(Box::new(|_, _, _| true)));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let relay = Self {
-            url: format!("http://127.0.0.1:{port}"),
+            url: format!("{scheme}://127.0.0.1:{port}"),
             gate,
             rule,
             asked,
@@ -173,7 +208,8 @@ impl Relay {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let (to, gate, rule, asked) = (to.clone(), gate.clone(), rule.clone(), asked.clone());
-                std::thread::spawn(move || serve(&stream.unwrap(), &to, &gate, &rule, &asked));
+                let wrap = wrap.clone();
+                std::thread::spawn(move || serve(wrap(stream.unwrap()), &to, &gate, &rule, &asked));
             }
         });
         relay
@@ -218,7 +254,13 @@ pub fn http_ok(body: &str) -> String {
     format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
 }
 
-fn serve(stream: &TcpStream, to: &Rpc, gate: &Mutex<Gate>, rule: &Mutex<Rule>, asked: &Mutex<Vec<String>>) {
+fn serve(
+    stream: Box<dyn Stream>,
+    to: &Rpc,
+    gate: &Mutex<Gate>,
+    rule: &Mutex<Rule>,
+    asked: &Mutex<Vec<String>>,
+) {
     let mut reader = BufReader::new(stream);
     while let Some((_, body)) = read_request(&mut reader) {
         let request: Value = serde_json::from_slice(&body).unwrap();
@@ -246,10 +288,9 @@ fn serve(stream: &TcpStream, to: &Rpc, gate: &Mutex<Gate>, rule: &Mutex<Rule>, a
         if !all.all(|((one, method), answer)| rule.lock().unwrap()(method, &one["params"], answer)) {
             return;
         }
-        if (&mut &*stream)
-            .write_all(http_ok(&answer.to_string()).as_bytes())
-            .is_err()
-        {
+        let (stream, answer) = (reader.get_mut(), http_ok(&answer.to_string()));
+        let sent = stream.write_all(answer.as_bytes()).and_then(|()| stream.flush());
+        if sent.is_err() {
             return;
         }
     }

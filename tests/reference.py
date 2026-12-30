@@ -6,14 +6,14 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # A second implementation of what crates/swap-keys does, written from docs/protocol.md in plain Python: curve points,
-# hashes, deals, proofs and addresses, of the messages of crates/swap-engine, and of the transactions that
-# crates/swap-nodes signs. It shares no code with the Rust libraries. It is slow, and it does not protect secrets, so it
-# is only for tests.
+# hashes, deals, proofs and addresses, of the messages of crates/swap-engine, of the transactions that crates/swap-nodes
+# signs, and of the offers and the backup of crates/ombre-exchange. It shares no code with the Rust libraries. It is
+# slow, and it does not protect secrets, so it is only for tests.
 #
 # Three implementations check the same file, tests/vectors.txt:
 #   - this script computes the values in the file again and compares them;
-#   - crates/swap-keys/tests/vectors.rs, crates/swap-engine/tests/document.rs and
-#     crates/swap-nodes/tests/transactions.rs do the same with the Rust libraries;
+#   - crates/swap-keys/tests/vectors.rs, crates/swap-engine/tests/document.rs, crates/swap-nodes/tests/transactions.rs
+#     and crates/ombre-exchange/src/vectors.rs do the same with the Rust libraries;
 #   - the tests in contracts/test do it with the escrow contract, as far as the contract needs them.
 # The script also checks the addresses in docs/protocol.md, whose capital letters are a checksum (EIP-55).
 #
@@ -312,6 +312,62 @@ def through_ethereum(raw: bytes) -> bytes:
     return (keccak256(b"sendL2Message(bytes)")[:4] + word(32) + word(len(message)) + message
             + bytes(-len(message) % 32))
 
+# ------------------------------------------------------------------ The program: offers, keys and backup
+def offers(chain_id: int, *offers: tuple[int, bytes, int, int, int, int]) -> bytes:
+    """The list of offers (section 7). An offer is what its maker does (1: buy, 2: sell), the asset, the price of one
+    OMB in units of 10^-18, the least and the most OMB, and the confirmations."""
+    return b"\1" + chain_id.to_bytes(8, "big") + b"".join(
+        bytes([maker]) + asset + price.to_bytes(16, "big") + least.to_bytes(8, "big") + most.to_bytes(8, "big")
+        + confirmations.to_bytes(4, "big") for maker, asset, price, least, most, confirmations in offers)
+
+def account_key(spend_key: bytes, number: int) -> bytes:
+    return keccak256(tag("Ombre Exchange v1 account") + spend_key + word(number))
+
+def backup_key(spend_key: bytes) -> bytes:
+    return keccak256(tag("Ombre Exchange v1 backup") + spend_key)
+
+def chacha20(key: bytes, counter: int, nonce: bytes) -> bytes:
+    """One block of the key stream (RFC 8439, section 2.3)"""
+    start = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574, *struct.unpack("<8L", key), counter,
+             *struct.unpack("<3L", nonce)]
+    state = list(start)
+    def mix(a: int, b: int, c: int, d: int) -> None:
+        for x, y, z, bits in ((a, b, d, 16), (c, d, b, 12), (a, b, d, 8), (c, d, b, 7)):
+            state[x] = (state[x] + state[y]) % 2**32
+            changed = state[z] ^ state[x]
+            state[z] = (changed << bits | changed >> (32 - bits)) % 2**32
+    for _ in range(10):
+        for i in range(4):
+            mix(i, 4 + i, 8 + i, 12 + i)
+        for i in range(4):
+            mix(i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4)
+    return struct.pack("<16L", *((a + b) % 2**32 for a, b in zip(state, start)))
+
+def seal(key: bytes, nonce: bytes, text: bytes, bound: bytes) -> bytes:
+    """ChaCha20-Poly1305 (RFC 8439, section 2.8): the encrypted text and the tag"""
+    stream = b"".join(chacha20(key, 1 + i, nonce) for i in range(len(text) // 64 + 1))
+    sealed = bytes(a ^ b for a, b in zip(text, stream))
+    once = chacha20(key, 0, nonce)
+    r = int.from_bytes(once[:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
+    s = int.from_bytes(once[16:32], "little")
+    data = (bound + bytes(-len(bound) % 16) + sealed + bytes(-len(sealed) % 16)
+            + len(bound).to_bytes(8, "little") + len(sealed).to_bytes(8, "little"))
+    total = 0
+    for i in range(0, len(data), 16):
+        total = (total + int.from_bytes(data[i:i + 16] + b"\1", "little")) * r % (2**130 - 5)
+    return sealed + ((total + s) % 2**128).to_bytes(16, "little")
+
+def journal_entry(swap: int, time: int, kind: str, content: bytes) -> bytes:
+    return (swap.to_bytes(4, "big") + time.to_bytes(8, "big") + len(kind).to_bytes(8, "big") + kind.encode("ascii")
+            + len(content).to_bytes(8, "big") + content)
+
+def backup(key: bytes, height: int, entries: list[bytes], nonces: list[bytes]) -> bytes:
+    """The copy of a journal (section 11)"""
+    head = f"Ombre Exchange backup 1, from block {height}\n".encode("ascii")
+    records = (nonce + seal(key, nonce, entry, head + number.to_bytes(8, "big"))
+               for number, (entry, nonce) in enumerate(zip(entries, nonces, strict=True)))
+    return head + b"".join(len(record).to_bytes(4, "big") + record for record in records)
+
 # ------------------------------------------------------------------ Addresses
 DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 DIGITS_FOR_BYTES = (0, 2, 3, 5, 6, 7, 9, 10, 11)
@@ -333,8 +389,8 @@ def address(network: str, spend_key: bytes, view_key: bytes) -> str:
 
 # ------------------------------------------------------------------ The vectors
 HEADER = """\
-# Test vectors for Ombre Exchange. tests/reference.py wrote this file and checks it. The Rust libraries and the escrow
-# contract check it, too (the tests in crates/swap-keys, crates/swap-engine, crates/swap-nodes and contracts/test).
+# Test vectors for Ombre Exchange. tests/reference.py wrote this file and checks it. The Rust programs and the escrow
+# contract check it, too (the tests in all folders of crates and in contracts/test).
 # Every secret in it is public: never use one for real money.
 #
 # One vector per line, fields separated by spaces. Points, proofs and wallet keys are in Ombre's little-endian bytes;
@@ -358,6 +414,10 @@ HEADER = """\
 #               <hash> <bytes>: for the escrow of this deal. A call can have details: approve:<amount>,
 #               open:<first time>:<last time>, payoutTo:<address>. `inbox:<address>` puts the transaction of the line
 #               before into this inbox on Ethereum, and offers a tip of a twentieth of the highest fee.
+#   offers <chain ID> <bytes>: sell 1 to 40 OMB at 0.05 USDC, and
+#          buy 2.5 to 1000 OMB at 0.00001 ETH with 60 confirmations
+#   account <secret spend key of the wallet> <number> <secret key of the account> <its address>
+#   backup <secret spend key of the wallet> <first block> <the whole file> <entry of the journal> ...
 #
 # A chain is one hash over the commitments of many secrets. It starts as 0, and each commitment c turns the chain h
 # into Keccak-256(h, c).
@@ -537,6 +597,21 @@ def vector_lines(long_series: list[str]) -> list[str]:
                 raw = transaction(key, int(deal["chain_id"]), nonce, 0, fee, gas, *call(what, deal, terms, pair))
             lines.append(f"transaction {name} {what} {word(key).hex()} {account(key).hex()} {nonce} {fee} {gas} "
                          f"{keccak256(raw).hex()} {raw.hex()}")
+
+    usdc, omb = bytes.fromhex("75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"), 10**9   # on Arbitrum Sepolia
+    listed = offers(421_614, (2, usdc, 5 * 10**16, omb, 40 * omb, 20),
+                    (1, bytes(20), 10**13, 5 * omb // 2, 1000 * omb, 60))
+    lines.append(f"offers 421614 {listed.hex()}")
+    for i, spend_key in enumerate(bytes.fromhex(wallet[0]) for wallet in OMBRE_WALLETS):
+        for number in (1, 2, 20):
+            key = account_key(spend_key, number)
+            lines.append(f"account {spend_key.hex()} {number} {key.hex()} {account(int.from_bytes(key, 'big')).hex()}")
+        # One entry without content, some of the usual size, and one with 1 to 3 whole blocks of the cipher
+        entries = [journal_entry(1 + n, 1_800_000_000 + n, "entry", keccak256(bytes([n])) * size)
+                   for n, size in enumerate((0, 1, 5, 2 * i + 1))]
+        nonces = [keccak256(b"nonce" + bytes([i, n]))[:12] for n in range(len(entries))]
+        lines.append(" ".join(("backup", spend_key.hex(), str(1000 * i), backup(
+            backup_key(spend_key), 1000 * i, entries, nonces).hex(), *(entry.hex() for entry in entries))))
     return lines
 
 # ------------------------------------------------------------------ The checks
@@ -559,6 +634,11 @@ def check_self() -> int:
         ("%064x%064x" % ecdsa(1, hashlib.sha256(b"Satoshi Nakamoto").digest())[:2],
          "934b1ea10a4b3c1757e2b0c017d0b6143ce3c9a7e6a4a49860d7a6ab210ee3d8"
          "2442ce9d2b916064108014783e923ec36b49743e2ffa1c4496f01a512aafd9e5"),
+        # RFC 8439, section 2.8.2
+        (seal(bytes(range(0x80, 0xA0)), bytes.fromhex("070000004041424344454647"),
+              b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
+              b"sunscreen would be it.", bytes.fromhex("50515253c0c1c2c3c4c5c6c7"))[-16:].hex(),
+         "1ae10b594f09e26a7e902ecbd0600691"),
     )
     for got, expected in known:
         if got != expected:

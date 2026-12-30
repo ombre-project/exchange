@@ -263,3 +263,30 @@ fn a_million_secrets_have_the_expected_commitments() {
         .sum();
     assert_eq!(million, 1_000_000);
 }
+
+#[test]
+fn other_keys_follow_from_the_wallet() {
+    for field in lines("account", 9) {
+        let key = account_key(&word(field[0]), field[1].parse().unwrap());
+        assert_eq!(to_hex(&*key), field[2]);
+    }
+}
+
+/// The examples in EIP-1014 with the salt 0.
+#[test]
+fn contracts_come_to_the_addresses_of_the_standard() {
+    let nobody = "0000000000000000000000000000000000000000";
+    let beef = "deadbeef00000000000000000000000000000000";
+    for (creator, code, address) in [
+        (nobody, &[0][..], "4d1a2e2bb4f88f0250f26ffff098b0b30b26bf38"),
+        (beef, &[0], "b928f69bb1d91cd65274e3c79d8986362984fda3"),
+        (
+            nobody,
+            &[0xde, 0xad, 0xbe, 0xef],
+            "70f2b2914a2a4b783faefb75f459a580616fcb5e",
+        ),
+        (nobody, &[], "e33c0c7f7df4809055c3eba6c09cfe4baf1bd9e0"),
+    ] {
+        assert_eq!(deployed(&bytes(creator), code), bytes(address));
+    }
+}

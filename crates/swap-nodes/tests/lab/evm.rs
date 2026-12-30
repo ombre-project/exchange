@@ -13,7 +13,7 @@ pub const GWEI: u128 = 1_000_000_000;
 pub const ETH: EvmAddress = [0; 20];
 
 /// The factory is the first contract of this account, so it has the same address in every test.
-const DEPLOYER: &str = "0xd3910000000000000000000000000000000000d3";
+pub const DEPLOYER: &str = "0xd3910000000000000000000000000000000000d3";
 
 pub fn hex(bytes: &[u8]) -> String {
     let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -45,27 +45,32 @@ pub fn selector(signature: &str) -> String {
     topic(signature)[2..10].to_owned()
 }
 
-/// A chain that makes a block only if a test wants one.
+/// A chain of one test.
 pub struct Anvil {
     pub rpc: Rpc,
     _program: Program,
 }
 
 impl Anvil {
+    /// A chain that makes a block only if a test wants one. The last final block is 16 blocks behind the newest one.
     pub fn start(chain_id: u64, folder: &Path) -> Self {
+        let time = START.to_string();
+        Self::start_with(
+            chain_id,
+            folder,
+            &["--no-mining", "--slots-in-an-epoch", "8", "--timestamp", &time],
+        )
+    }
+
+    pub fn start_with(chain_id: u64, folder: &Path, more: &[&str]) -> Self {
         let port = free_port();
         let program = std::env::var("ANVIL").unwrap_or("anvil".into());
-        let arguments = [
+        let (port_text, chain_id_text) = (port.to_string(), chain_id.to_string());
+        let mut arguments = vec![
             "--port",
-            &port.to_string(),
+            &port_text,
             "--chain-id",
-            &chain_id.to_string(),
-            "--timestamp",
-            &START.to_string(),
-            // The last final block is 16 blocks behind the newest one.
-            "--no-mining",
-            "--slots-in-an-epoch",
-            "8",
+            &chain_id_text,
             "--hardfork",
             "osaka",
             "--gas-limit",
@@ -75,6 +80,7 @@ impl Anvil {
             "--accounts",
             "1",
         ];
+        arguments.extend(more);
         let program = Program::start(
             Path::new(&program),
             &arguments,
@@ -99,13 +105,19 @@ impl Anvil {
         self.rpc.call("evm_mine", json!([]));
     }
 
-    /// Makes so many blocks, the first one with this time, and then one every `pause` seconds.
+    /// Makes so many blocks, the first one with this time, and then one every `pause` seconds. Anvil's own clock has no
+    /// part in this: while a computer is busy, that would add a second here and there.
     pub fn mine_many(&self, count: u64, time: u64, pause: u64) {
         if count > 0 {
             self.mine(time);
         }
+        if count > 2 {
+            self.rpc.call("anvil_setBlockTimestampInterval", json!([pause]));
+            self.rpc.call("anvil_mine", json!([count - 2]));
+            self.rpc.call("anvil_removeBlockTimestampInterval", json!([]));
+        }
         if count > 1 {
-            self.rpc.call("anvil_mine", json!([count - 1, pause]));
+            self.mine(time + (count - 1) * pause);
         }
     }
 
@@ -144,7 +156,7 @@ impl Anvil {
         self.transact(json!({"from": DEPLOYER, "to": hex(&to), "data": data}));
     }
 
-    fn transact(&self, mut transaction: Value) -> Value {
+    pub fn transact(&self, mut transaction: Value) -> Value {
         transaction["gas"] = "0x1c9c380".into();
         let hash = self.rpc.call("eth_sendTransaction", json!([transaction]));
         self.rpc.call("evm_mine", json!([]));
@@ -171,6 +183,17 @@ impl Anvil {
             .call("anvil_setBalance", json!([hex(&account), format!("{amount:#x}")]));
     }
 
+    /// Takes everything away that an account has of a token, as some issuers can do.
+    pub fn take_away(&self, token: EvmAddress, account: EvmAddress) {
+        // The balances are in the first mapping of the contract.
+        let place = from_hex(&json!(format!("0x{}{}", word(&account), word(&[0]))));
+        let place = hex(&message::message_hash(&place));
+        let nothing = format!("0x{}", word(&[0]));
+        self.rpc
+            .call("anvil_setStorageAt", json!([hex(&token), place, nothing]));
+        assert_eq!(self.tokens(token, account), 0);
+    }
+
     pub fn tokens(&self, token: EvmAddress, account: EvmAddress) -> u128 {
         let word = self.call(token, "balanceOf(address)", &[word(&account)]);
         u128::from_be_bytes(word[16..].try_into().unwrap())
@@ -191,6 +214,7 @@ pub fn profile(factory: EvmAddress, token: EvmAddress) -> ChainProfile {
         address,
         decimals,
         approve_from_zero: false,
+        for_tests: true,
     };
     ChainProfile {
         network: Network::Regtest,

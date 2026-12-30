@@ -17,6 +17,7 @@ mod chain;
 mod codec;
 mod decide;
 mod engine;
+mod errand;
 mod journal;
 pub mod message;
 mod profile;
@@ -24,11 +25,12 @@ mod record;
 mod talk;
 
 pub use chain::{
-    Call, Chains, EscrowState, EthereumOrder, EthereumView, Evm, EvmView, Incoming, NoAnswer, Ombre,
-    OmbreNode, Order, Passage, Payment, Place, Reserve, Sending, Signed, Snapshot, Watch,
+    AccountView, Call, Chains, ErrandOrder, EscrowState, EthereumOrder, EthereumView, Evm, EvmView, Incoming,
+    NoAnswer, Ombre, OmbreNode, Order, Passage, Payment, Place, Reserve, Sending, Signed, Snapshot, Watch,
 };
 pub use decide::{Deadlines, Waiting, turn};
 pub use engine::{Engine, EngineError, Step};
+pub use errand::{Errand, ErrandRecord, Task};
 pub use journal::{Journal, JournalError};
 pub use message::Trade;
 pub use profile::{Asset, ChainProfile, GasLimits, Inbox, Limits, Times};

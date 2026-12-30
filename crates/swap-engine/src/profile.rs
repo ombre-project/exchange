@@ -21,6 +21,8 @@ pub struct Asset {
     pub decimals: u8,
     /// Whether `approve` works only while the allowance is 0, as for USDT on Ethereum.
     pub approve_from_zero: bool,
+    /// Whether this is a token for tests: everybody can make as much of it as they want.
+    pub for_tests: bool,
 }
 
 /// The times for one number of confirmations, in seconds after the opening of the escrow.
@@ -88,6 +90,8 @@ pub struct ChainProfile {
     pub inbox: Option<Inbox>,
     /// What a swap can be paid with.
     pub assets: &'static [Asset],
+    /// The smallest amount of OMB in a swap. Much less could be lost among the fees.
+    pub least_omb: u64,
     /// The times for each number of confirmations that this program accepts.
     pub times: &'static [Times],
     /// The buyer can open the escrow for this long after the agreement.
@@ -111,8 +115,14 @@ pub struct ChainProfile {
     pub urgent_margin: u32,
 }
 
+/// Where the factory is on every chain. The address follows from its code (`contracts/deploy`), so nobody can put
+/// anything else there.
+const FACTORY: EvmAddress = address("2bECC592A977064D925A902243520D00dBc49340");
+/// Where the test token is on every test network, for the same reason.
+const TEST_USDT: EvmAddress = address("e941187eA6215d71F0B55E17B6592Cc8e319EBC9");
+
 impl ChainProfile {
-    /// Arbitrum One. `docs/protocol.md` explains the values in sections 6 and 10. There is no factory yet, so this
+    /// Arbitrum One. `docs/protocol.md` explains the values in sections 6 and 10. It names no factory yet, so this
     /// version of the program cannot start a swap with real money.
     pub const ARBITRUM_ONE: Self = Self {
         name: "Arbitrum One",
@@ -132,6 +142,7 @@ impl ChainProfile {
             token("DAI", "DA10009cBd5D07dd0CeCc66161FC93D7c9000da1", 18),
             token("USDS", "6491c05A82219b8D1479057361ff1654749b876b", 18),
         ],
+        least_omb: 100_000_000, // 0.1 OMB
         times: &[times(20, 4, 30, 56), times(60, 8, 34, 60), times(120, 13, 39, 65)],
         open_within: 30 * MINUTE,
         open_margin: 5 * MINUTE,
@@ -150,6 +161,49 @@ impl ChainProfile {
         },
         fee_margin: 5,
         urgent_margin: 1000,
+    };
+
+    /// Arbitrum Sepolia, the test network of Arbitrum One, together with Ombre's testnet. Nothing there is worth
+    /// anything. The rules and the times are those of Arbitrum One.
+    pub const ARBITRUM_SEPOLIA: Self = Self {
+        name: "Arbitrum Sepolia",
+        chain_id: 421_614,
+        network: Network::Testnet,
+        factory: Some(FACTORY),
+        inbox: Some(Inbox {
+            ethereum: 11_155_111, // Ethereum's test network Sepolia
+            inbox: address("aAe29B0366299461418F5324a79Afc425BE5ae21"),
+            bridge: address("38f918D0E9F1b721EDaA41302E399fa1B79333a9"),
+            sequencer_inbox: address("6c97864CE4bEf387dE0b3310A44230f7E3F1be0D"),
+        }),
+        assets: &[
+            token("ETH", "0000000000000000000000000000000000000000", 18),
+            token("USDC", "75faf114eafb1BDbe2F0316DF893fd58CE46AA4d", 6), // Circle's own for tests
+            Asset {
+                name: "tUSDT",
+                address: TEST_USDT,
+                decimals: 6,
+                approve_from_zero: true,
+                for_tests: true,
+            },
+        ],
+        ..Self::ARBITRUM_ONE
+    };
+
+    /// Private chains on one computer: Anvil with the numbers 31337 and 31338, and `ombred --regtest`. Everything else
+    /// is as on the test networks, so the whole program can be tried without any network.
+    pub const PRIVATE: Self = Self {
+        name: "a private chain",
+        chain_id: 31_337,
+        network: Network::Regtest,
+        inbox: match Self::ARBITRUM_SEPOLIA.inbox {
+            Some(inbox) => Some(Inbox {
+                ethereum: 31_338,
+                ..inbox
+            }),
+            None => None,
+        },
+        ..Self::ARBITRUM_SEPOLIA
     };
 
     /// The asset with this address.
@@ -174,20 +228,21 @@ impl ChainProfile {
             Call::Payout | Call::PayoutTo(_) => self.gas.payout,
             Call::Deposit(_) => return self.gas.deposit,
             Call::Force(_) => return self.gas.force,
+            Call::Errand => return 0, // each one has its own
         };
         limit.saturating_add(data_gas.saturating_mul(self.fee_margin.into()))
     }
 
     /// The ETH that the account on Ethereum must hold before a transaction may rely on the way through it: for both
     /// steps, at twice the current price.
-    pub(crate) fn passage_reserve(&self, gas_price: u128) -> u128 {
+    pub fn passage_reserve(&self, gas_price: u128) -> u128 {
         let gas = u128::from(self.gas.deposit.saturating_add(self.gas.force));
         gas.saturating_mul(gas_price).saturating_mul(2)
     }
 
     /// The ETH that an account must hold for the fees of all transactions that one side may need in a swap, with or
     /// without the approvals of a token.
-    pub(crate) fn fee_reserve(&self, role: Role, approvals: bool, gas_price: u128, data_gas: u64) -> u128 {
+    pub fn fee_reserve(&self, role: Role, approvals: bool, gas_price: u128, data_gas: u64) -> u128 {
         let mut calls = match role {
             Role::Buyer => vec![Call::Open, Call::Ready, Call::Refund, Call::Payout],
             Role::Seller => vec![Call::Claim, Call::Payout],
@@ -243,6 +298,7 @@ const fn token(name: &'static str, text: &str, decimals: u8) -> Asset {
         address: address(text),
         decimals,
         approve_from_zero: false,
+        for_tests: false,
     }
 }
 

@@ -5,6 +5,7 @@
 //! The file holds the secrets of the swaps, so only the user may read it. While a program has it open, no other one
 //! can use it.
 
+use crate::codec::{BadBytes, Reader, Writer};
 use crate::record::SwapId;
 use core::fmt;
 use rusqlite::{Connection, OpenFlags, params};
@@ -138,10 +139,60 @@ impl Journal {
 
     /// Reads all lines, in the order in which they were added.
     pub(crate) fn lines(&self) -> Result<Vec<Line>, JournalError> {
+        self.lines_after(0)
+    }
+
+    /// Copies all entries except the first `known` ones. [`Journal::restore`] makes a journal of them again. They hold
+    /// the secrets of the swaps.
+    pub fn entries(&self, known: usize) -> Result<Vec<Vec<u8>>, JournalError> {
+        let lines = self.lines_after(known)?.into_iter();
+        let entries = lines.map(|line| {
+            Writer::default()
+                .u32(line.swap.0)
+                .u64(line.time)
+                .long(line.kind.as_bytes())
+                .long(&line.content)
+                .end()
+        });
+        Ok(entries.collect())
+    }
+
+    /// Makes a new journal of all entries of another one, in the same order.
+    pub fn restore(path: &Path, entries: &[Vec<u8>]) -> Result<Self, JournalError> {
+        let read = |entry: &Vec<u8>| {
+            let mut r = Reader::new(entry);
+            let (swap, time) = (SwapId(r.u32()?), r.u64()?);
+            let (kind, content) = (r.long()?.to_vec(), r.long()?.to_vec());
+            r.end()?;
+            let kind = String::from_utf8(kind).map_err(|_| BadBytes)?;
+            Ok(Line {
+                swap,
+                time,
+                kind,
+                content,
+            })
+        };
+        let lines: Result<Vec<Line>, BadBytes> = entries.iter().map(read).collect();
+        let lines = lines.map_err(|_| JournalError("a copied entry cannot be read".into()))?;
+        let mut journal = Self::open(path)?;
+        if !journal.lines()?.is_empty() {
+            return Err(JournalError("there is a journal already".into()));
+        }
+        journal.append(&lines)?;
+        Ok(journal)
+    }
+
+    /// When the newest entry was made, by the clock of the computer at that time.
+    pub fn last_time(&self) -> Result<Option<u64>, JournalError> {
+        Ok(self.lines()?.last().map(|line| line.time))
+    }
+
+    fn lines_after(&self, known: usize) -> Result<Vec<Line>, JournalError> {
+        let known = i64::try_from(known).map_err(|_| JournalError("too many entries".into()))?;
         let mut query = self
             .0
-            .prepare("SELECT swap, time, kind, content FROM entry ORDER BY number")?;
-        let lines = query.query_map([], |row| {
+            .prepare("SELECT swap, time, kind, content FROM entry ORDER BY number LIMIT -1 OFFSET ?1")?;
+        let lines = query.query_map([known], |row| {
             let time: i64 = row.get(1)?;
             let time = u64::try_from(time).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, time))?;
             Ok(Line {

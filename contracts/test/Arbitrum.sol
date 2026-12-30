@@ -58,10 +58,12 @@ contract Inbox {
 contract SequencerInbox {
     Bridge private immutable BRIDGE;
     uint64 private constant DELAY = 7200;
+    uint64 private constant DELAY_SECONDS = 24 hours;
     uint256 public totalDelayedMessagesRead;
 
     error DelayedBackwards();
     error ForceIncludeBlockTooSoon();
+    error ForceIncludeTimeTooSoon();
     error IncorrectMessagePreimage();
 
     constructor(Bridge bridge) {
@@ -82,6 +84,8 @@ contract SequencerInbox {
     ) external {
         if (count <= totalDelayedMessagesRead) revert DelayedBackwards();
         if (blockAndTime[0] + DELAY >= block.number) revert ForceIncludeBlockTooSoon();
+        // Older versions have this rule. It matters when Ethereum's blocks come faster than usual.
+        if (blockAndTime[1] + DELAY_SECONDS >= block.timestamp) revert ForceIncludeTimeTooSoon();
         bytes32 given = keccak256(abi.encode(kind, sender, blockAndTime[0], blockAndTime[1], baseFee, dataHash));
         if (given != _hash(count - 1)) revert IncorrectMessagePreimage();
         totalDelayedMessagesRead = count;

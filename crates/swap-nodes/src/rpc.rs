@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Requests to a server on this computer: JSON over HTTP, with the login that Ombre's programs ask for.
+//! Requests to a server: JSON over HTTP, with the login that Ombre's programs ask for. To another computer, everything
+//! goes through TLS.
 
 use md5::{Digest as _, Md5};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 use swap_engine::NoAnswer;
 use ureq::Agent;
-use ureq::http::{HeaderMap, Response, StatusCode};
+use ureq::http::{HeaderMap, Response, StatusCode, Uri};
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
 /// No answer of an honest server is longer than this.
 const LARGEST_ANSWER: u64 = 32 << 20;
 
 /// The name and the password for `ombred` or `ombre-wallet-rpc`.
+#[derive(Clone)]
 pub struct Login {
     /// The name.
     pub user: String,
@@ -57,8 +61,11 @@ pub(crate) type Request<'a> = (&'a str, Value);
 
 /// A server, and the connection to it.
 pub(crate) struct Server {
-    /// `http://127.0.0.1:PORT`, and maybe a path.
+    /// Where it is, with the path.
     url: String,
+    /// The same without the path. For a server on another computer, the path can contain a key that belongs to the
+    /// user, so only this is shown.
+    name: String,
     /// Where it takes JSON-RPC requests: a path below the URL, or nothing.
     json_rpc: &'static str,
     agent: Agent,
@@ -66,42 +73,55 @@ pub(crate) struct Server {
     /// What the server wants to have in the answer to its question for the login: `realm` and `nonce`. And how often
     /// this side has answered it.
     question: Option<(String, String, u32)>,
+    /// How many requests it takes at once, as far as this side knows.
+    at_once: usize,
 }
 
 impl Server {
-    /// This version talks only to this computer, because it has no TLS. So the network cannot read or change anything.
     pub(crate) fn new(
         url: &str,
         json_rpc: &'static str,
         login: Option<Login>,
         timeout: Duration,
     ) -> Result<Self, NoAnswer> {
-        let rest = url.strip_prefix("http://127.0.0.1:").unwrap_or_default();
-        let port = rest.split('/').next().unwrap_or_default();
-        if !port
-            .parse::<u16>()
-            .is_ok_and(|number| number > 0 && number.to_string() == port)
-        {
-            return Err(NoAnswer(format!(
-                "{url}: only http://127.0.0.1:PORT works in this version"
-            )));
-        }
+        Self::with_roots(url, json_rpc, login, timeout, system_roots)
+    }
+
+    /// Without TLS, this talks only to this computer. So nobody in the network can read or change anything.
+    fn with_roots(
+        url: &str,
+        json_rpc: &'static str,
+        login: Option<Login>,
+        timeout: Duration,
+        roots: impl FnOnce() -> Result<Vec<Certificate<'static>>, NoAnswer>,
+    ) -> Result<Self, NoAnswer> {
+        let name = name(url).ok_or(NoAnswer(format!(
+            "{}: only https://HOST and http://127.0.0.1:PORT are possible",
+            url.split('/').take(3).collect::<Vec<_>>().join("/")
+        )))?;
         // A server ties the login to one connection, so the answer to its question must use the same one. A proxy from
         // the environment and a redirection to somewhere else have no place here.
-        let config = Agent::config_builder()
+        let mut config = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
             .max_idle_connections_per_host(1)
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(timeout))
-            .build();
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(timeout));
+        if url.starts_with("https:") {
+            let tls = TlsConfig::builder()
+                .root_certs(RootCerts::from(roots()?))
+                .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+            config = config.https_only(true).tls_config(tls.build());
+        }
         Ok(Self {
             url: url.trim_end_matches('/').into(),
+            name,
             json_rpc,
-            agent: config.into(),
+            agent: config.build().into(),
             login,
             question: None,
+            at_once: usize::MAX,
         })
     }
 
@@ -109,8 +129,13 @@ impl Server {
         &self.url
     }
 
+    /// What identifies the server, without the path.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     fn error(&self, what: impl core::fmt::Display) -> NoAnswer {
-        NoAnswer(format!("{}: {what}", self.url))
+        NoAnswer(format!("{}: {what}", self.name))
     }
 
     /// Sends one JSON-RPC request.
@@ -120,30 +145,49 @@ impl Server {
         self.result(answer, 0)
     }
 
-    /// Sends several JSON-RPC requests at once. Every one of them must bring a result.
+    /// Sends several JSON-RPC requests, as many at once as the server takes. Every one of them must bring a result.
     pub(crate) fn batch(&mut self, requests: &[Request<'_>]) -> Result<Vec<Value>, Failure> {
-        if requests.is_empty() {
-            return Ok(Vec::new()); // JSON-RPC allows no empty list
+        let (mut results, mut left) = (Vec::new(), requests);
+        while !left.is_empty() {
+            let (now, later) = left.split_at(left.len().min(self.at_once));
+            if let [(method, parameters)] = now {
+                results.push(self.call(method, parameters.clone())?);
+            } else if let Some(answers) = self.list(now)? {
+                results.extend(answers);
+            } else {
+                self.at_once = now.len() / 2;
+                continue;
+            }
+            left = later;
         }
+        Ok(results)
+    }
+
+    /// Sends a list of requests. `None`: the server refuses the list as a whole. Some take only short ones or none.
+    fn list(&mut self, requests: &[Request<'_>]) -> Result<Option<Vec<Value>>, Failure> {
         let numbered = requests.iter().enumerate();
         let body = numbered.map(|(id, (method, parameters))| {
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": parameters})
         });
         let answer = self.post(self.json_rpc, &Value::Array(body.collect()))?;
         let Value::Array(mut answers) = answer else {
-            // Some servers answer to a whole batch with one error.
-            return Err(match self.result(answer, u64::MAX) {
-                Err(failure @ Failure::Refused { .. }) => failure,
-                _ => self.error("no list of answers").into(),
-            });
+            return match self.result(answer, u64::MAX) {
+                Err(Failure::Refused { .. }) => Ok(None),
+                _ => Err(self.error("no list of answers").into()),
+            };
         };
+        if answers.len() != requests.len() {
+            // Some put the reason why they refuse the list into a list of its own.
+            return match &answers[..] {
+                [answer] if answer["error"]["message"].is_string() => Ok(None),
+                _ => Err(self.error("not one answer for each request").into()),
+            };
+        }
         // They may come in any order.
         answers.sort_by_key(|answer| answer["id"].as_u64());
-        if answers.len() != requests.len() {
-            return Err(self.error("not one answer for each request").into());
-        }
         let answers = answers.into_iter().zip(0..);
-        answers.map(|(answer, id)| self.result(answer, id)).collect()
+        let results: Result<_, _> = answers.map(|(answer, id)| self.result(answer, id)).collect();
+        results.map(Some)
     }
 
     fn result(&self, mut answer: Value, id: u64) -> Result<Value, Failure> {
@@ -151,7 +195,7 @@ impl Server {
             return Err(Failure::Refused {
                 code: answer["error"]["code"].as_i64().unwrap_or(0),
                 message: message.chars().filter(|c| !c.is_control()).take(300).collect(),
-                server: self.url.clone(),
+                server: self.name.clone(),
             });
         }
         if answer["id"].as_u64() != Some(id) {
@@ -181,6 +225,10 @@ impl Server {
             {
                 Ok(json)
             }
+            // The request is too large for the server, or it takes no lists.
+            (status @ (StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE), _) => {
+                Ok(json!({"error": {"message": format!("HTTP status {status}")}}))
+            }
             (status, _) => Err(self.error(format!("HTTP status {status}"))),
         }
     }
@@ -199,6 +247,40 @@ impl Server {
         let body = answer.body_mut().with_config().limit(LARGEST_ANSWER);
         body.read_to_vec().map_err(|error| self.error(error))
     }
+}
+
+/// The part of a URL that identifies the server, if this program may talk to it.
+fn name(url: &str) -> Option<String> {
+    let parsed: Uri = url.parse().ok()?;
+    let (host, port) = (parsed.host()?, parsed.port().map(|port| port.as_u16()));
+    let name = match (parsed.scheme_str()?, port) {
+        ("https", None) => format!("https://{host}"),
+        ("https", Some(port)) => format!("https://{host}:{port}"),
+        ("http", Some(port)) if host == "127.0.0.1" => format!("http://{host}:{port}"),
+        _ => return None,
+    };
+    // Every server has only one spelling. And with a login in the URL, nobody can see at once where it leads.
+    let usual = !host.is_empty() && !host.ends_with('.') && host.to_lowercase() == host && port != Some(0);
+    let plain = !url.contains(['@', '#', '\\']) && url.bytes().all(|c| c.is_ascii_graphic());
+    let rest = url.strip_prefix(&name)?;
+    (usual && plain && (rest.is_empty() || rest.starts_with(['/', '?']))).then_some(name)
+}
+
+/// The root certificates of this computer.
+fn system_roots() -> Result<Vec<Certificate<'static>>, NoAnswer> {
+    let found = rustls_native_certs::load_native_certs();
+    if found.certs.is_empty() {
+        let why = found.errors.first().map(ToString::to_string).unwrap_or_default();
+        return Err(NoAnswer(format!(
+            "this computer has no root certificates, so nothing can go through TLS. Install the package \
+             ca-certificates. {why}"
+        )));
+    }
+    let roots = found
+        .certs
+        .iter()
+        .map(|root| Certificate::from_der(root).to_owned());
+    Ok(roots.collect())
 }
 
 impl Login {

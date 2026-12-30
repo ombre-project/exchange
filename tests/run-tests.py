@@ -13,10 +13,11 @@
 # The tests need no network. Before the first run, `cargo fetch --locked` gets the Rust packages, and a C compiler,
 # Foundry and solc 0.8.39 must be installed (README.md).
 #
-# The tests of crates/swap-nodes start real nodes: Foundry's Anvil and Ombre's programs. All of them listen only on
-# 127.0.0.1, on ports from 21000 to 25999, and keep their files in target/tmp. One test needs up to 700 MB, and as many
-# run at once as the memory and the cores allow. Compiling the Rust code needs up to 3 GB for a few seconds on a
-# computer with 16 cores. A command that runs longer than LIMIT is stopped, and no test leaves a process behind.
+# The tests of crates/swap-nodes and crates/ombre-exchange start real nodes: Foundry's Anvil and Ombre's programs. All
+# of them listen only on 127.0.0.1, on ports from 21000 to 26999, and keep their files in target/tmp. One test needs up
+# to 700 MB, and as many run at once as the memory and the cores allow. Compiling the Rust code needs up to 3 GB for a
+# few seconds on a computer with 16 cores. A command that runs longer than LIMIT is stopped, and no test leaves a
+# process behind.
 #
 # Run from the repository folder:
 #   python3.15 tests/run-tests.py [--ombre-bin FOLDER]    FOLDER holds ombred and ombre-wallet-rpc
@@ -32,8 +33,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LIMIT = 1800   # seconds
 WIDTH = 100
-NEED_OMBRE = {"ombre", "swaps"}   # these test files of crates/swap-nodes need Ombre's programs
-PORTS = range(21000, 27000)       # every program that a test starts listens on some of these
+REAL_NODES = {"swap-nodes": "--lib", "ombre-exchange": "--bins"}   # the crates with such tests, and their other tests
+NEED_OMBRE = {"ombre", "swaps", "program"}   # these test files need Ombre's programs, too
+PORTS = range(21000, 27000)                  # every program that a test starts listens on some of these
 
 def start_line(path: str) -> str:
     line = f"=== {time.strftime('%H:%M:%S')} {path} ==="
@@ -87,15 +89,15 @@ def lines_of(command: list[str], failure: list[str], folder: Path = ROOT, more: 
         process.wait()
         process.stdout.close()
 
-def real_nodes(anvil: str, ombre_bin: Path | None) -> tuple[list[str], dict[str, str]]:
+def real_nodes(crate: Path, anvil: str, ombre_bin: Path | None) -> tuple[list[str], dict[str, str]]:
     """What `cargo test` needs for the tests with real nodes: more arguments, and environment variables. Without
     `ombre_bin`, only those that need nothing of Ombre."""
     files, more = [], {"ANVIL": anvil}
     if ombre_bin:
         more["OMBRE_BIN"] = str(ombre_bin)
     else:
-        names = {file.stem for file in (ROOT / "crates/swap-nodes/tests").glob("*.rs")} - NEED_OMBRE
-        files = ["--lib", *(word for name in sorted(names) for word in ("--test", name))]
+        names = {file.stem for file in (crate / "tests").glob("*.rs")} - NEED_OMBRE
+        files = [REAL_NODES[crate.name], *(word for name in sorted(names) for word in ("--test", name))]
     available = int(re.search(r"MemAvailable: +(\d+) kB", Path("/proc/meminfo").read_text())[1])
     at_once = max(1, min(os.process_cpu_count() or 1, available // 1_000_000, 8))
     return [*files, "--", "--include-ignored", f"--test-threads={at_once}"], more
@@ -190,8 +192,8 @@ def main() -> int:
     run_forge(forge, results)   # first, because the tests with real nodes use the compiled contracts
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
         crate, real = manifest.parent, ([], {})
-        if crate.name == "swap-nodes":
-            real = real_nodes(anvil, None if options.no_wallet else ombre_bin)
+        if crate.name in REAL_NODES:
+            real = real_nodes(crate, anvil, None if options.no_wallet else ombre_bin)
         run_cargo(cargo, crate, results, *real)
     run_python("tests/reference.py", [], results)
     if not options.no_wallet:

@@ -175,17 +175,19 @@ fn a_transaction_goes_through_ethereum() {
     // After a restart, the program finds it again. For 7,200 blocks, nothing can be done.
     bench.nodes = bench.restarted();
     assert_eq!(bench.passage(&raw, &[hash]), None);
-    bench.blocks(7199);
+    bench.blocks(7200);
     assert_eq!(bench.passage(&raw, &[hash]), None);
     let early = bench.ethereum.number();
     bench.blocks(1);
     let force = bench.passage(&raw, &[hash]).unwrap();
     assert_eq!((force.force, force.to), (true, bench.inbox.sequencer_inbox));
     assert_eq!(bench.ethereum.number(), early + 1);
-    // One block earlier, the contract refuses it.
-    bench.ethereum.rpc.call("anvil_rollback", json!([1]));
+    // Two blocks earlier, the contract refuses it.
+    bench.ethereum.rpc.call("anvil_rollback", json!([2]));
     let (_, good, _) = bench.pay(&force, gas.force);
     assert!(!good, "too early");
+    assert_eq!(bench.passage(&raw, &[hash]), None);
+    bench.blocks(1);
     assert_eq!(bench.passage(&raw, &[hash]), Some(force.clone()));
     let (_, good, used) = bench.pay(&force, gas.force);
     println!("force: {used} gas");
@@ -205,6 +207,51 @@ fn a_transaction_goes_through_ethereum() {
     let (again, _, _) = bench.pay(&deposit, gas.deposit);
     assert_eq!(bench.passage(&raw, &[hash, again]), None);
     assert_eq!(bench.look().unwrap().nonce, 4);
+}
+
+#[test]
+#[ignore = "needs anvil and the compiled contracts"]
+fn nobody_pays_for_a_way_out_that_is_still_closed() {
+    // Ethereum's blocks come faster than usual. After 7,200 of them, a version of the contract that counts the seconds,
+    // too, still refuses to let the transaction out.
+    let mut bench = Bench::new("fast");
+    let raw = [4; 300];
+    let deposit = bench.passage(&raw, &[]).unwrap();
+    let (hash, _, _) = bench.pay(&deposit, 600_000);
+    let put_in = bench.time;
+    let fast = |bench: &mut Bench, blocks: u64, seconds: u64| {
+        bench.ethereum.mine_many(blocks, bench.time + seconds, seconds);
+        bench.time += blocks * seconds;
+        bench.arbitrum.mine(bench.time);
+    };
+    fast(&mut bench, 8000, 10);
+    assert_eq!(bench.passage(&raw, &[hash]), None);
+    // When Anvil tries a call, its clock runs on, so this stops a minute before.
+    let left = put_in + 24 * HOUR - MINUTE - bench.time;
+    fast(&mut bench, left, 1);
+    assert_eq!(bench.passage(&raw, &[hash]), None);
+    fast(&mut bench, MINUTE + 1, 1);
+    let force = bench.passage(&raw, &[hash]).unwrap();
+    assert!(force.force && bench.pay(&force, 1_000_000).1);
+    // While somebody else forces it out, it is not there any more.
+    assert_eq!(bench.passage(&raw, &[hash]), None);
+
+    // A source that cannot tell is no reason to pay.
+    bench.nodes = bench.restarted();
+    let (again, _, _) = bench.pay(&deposit, 600_000);
+    bench.blocks(7201);
+    bench.relay.change(|method, parameters, answer| {
+        let from = &parameters[0]["from"];
+        if method == "eth_call" && from.is_string() {
+            *answer = json!({"id": 0, "error": {"code": -32000, "message": "busy"}});
+        }
+        true
+    });
+    bench.look();
+    let error = bench.nodes.passage(&raw, &[hash, again]).unwrap_err();
+    assert!(error.0.contains("busy"), "{error}");
+    bench.relay.honest();
+    assert!(bench.passage(&raw, &[hash, again]).unwrap().force);
 }
 
 #[test]

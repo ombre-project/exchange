@@ -41,6 +41,8 @@ pub struct Escrow {
     pub balance: u128,
     pub secret: Option<Word>,
     pub paid_out: bool,
+    /// The issuer of the token has frozen this escrow.
+    pub frozen: bool,
 }
 
 impl Escrow {
@@ -71,6 +73,8 @@ pub struct Tx {
     pub secret: Option<Word>,
     pub gas_limit: u64,
     pub max_fee: u128,
+    /// What the user wants, and the ETH that goes with it, if this has nothing to do with a swap.
+    pub errand: Option<(Errand, u128)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,10 +87,10 @@ impl State {
     /// Runs a transaction. Gives false if it does not get into a block at all.
     fn run(&mut self, tx: &Tx, time: u64, gas_price: u128, paused: bool) -> bool {
         let eth = tx.terms.asset == [0; 20];
-        let value = if tx.call == Call::Open && eth {
-            tx.terms.amount
-        } else {
-            0
+        let value = match &tx.errand {
+            Some((_, value)) => *value,
+            None if tx.call == Call::Open && eth => tx.terms.amount,
+            None => 0,
         };
         let account = self.accounts.entry(tx.account).or_default();
         let payable = u128::from(tx.gas_limit) * tx.max_fee + value <= account.eth;
@@ -96,6 +100,10 @@ impl State {
         account.nonce += 1;
         account.eth -= GAS_USED * gas_price;
         account.fees += GAS_USED * gas_price;
+        if let Some((errand, value)) = &tx.errand {
+            self.do_errand(errand, *value, paused);
+            return true;
+        }
 
         let address = tx.terms.escrow(&FACTORY);
         let escrow = self.escrows.get_mut(&address);
@@ -118,6 +126,7 @@ impl State {
                         balance: amount,
                         secret: None,
                         paid_out: false,
+                        frozen: false,
                     };
                     self.escrows.insert(address, escrow);
                 }
@@ -165,11 +174,32 @@ impl State {
         true
     }
 
+    /// Does what the user wants, if it is possible.
+    fn do_errand(&mut self, errand: &Errand, value: u128, paused: bool) {
+        let from = self.accounts.get_mut(&errand.account).unwrap();
+        let (to, eth, token) = match errand.task {
+            Task::SendEth { to, .. } => (to, value, 0),
+            Task::SendToken { to, amount, .. } if !paused && !from.frozen => (to, 0, amount),
+            Task::Mint { amount, .. } => {
+                from.token += amount;
+                return;
+            }
+            _ => return,
+        };
+        if from.token >= token {
+            from.token -= token;
+            from.eth -= eth;
+            let to = self.accounts.entry(to).or_default();
+            to.token += token;
+            to.eth += eth;
+        }
+    }
+
     fn pay(&mut self, address: EvmAddress, to: EvmAddress, paused: bool) {
         let escrow = self.escrows.get_mut(&address).unwrap();
         let eth = escrow.terms.asset == [0; 20];
         let account = self.accounts.entry(to).or_default();
-        if escrow.balance == 0 || (!eth && (paused || account.frozen)) {
+        if escrow.balance == 0 || (!eth && (paused || escrow.frozen || account.frozen)) {
             return;
         }
         *(if eth { &mut account.eth } else { &mut account.token }) += escrow.balance;
@@ -191,6 +221,7 @@ impl State {
                 opening: Some((address, escrow.terms.clone())),
                 secret: escrow.secret,
                 paid_out: escrow.paid_out,
+                factory: true,
             },
             None => Snapshot {
                 time,
@@ -201,6 +232,7 @@ impl State {
                 opening: None,
                 secret: None,
                 paid_out: false,
+                factory: true,
             },
         }
     }
@@ -230,9 +262,17 @@ struct EthereumTx {
     nonce: u64,
     gas_limit: u64,
     max_fee: u128,
-    /// Whether it forces the chain, or puts something into the inbox, and the number of the transaction.
-    force: bool,
-    number: usize,
+    what: EthereumTask,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EthereumTask {
+    /// Puts the transaction with this number into the inbox.
+    Deposit(usize),
+    /// Forces the chain to take it out.
+    Force(usize),
+    /// Sends this much ETH to somebody.
+    Send(u128),
 }
 
 /// Something in the inbox on Ethereum.
@@ -262,6 +302,8 @@ pub struct EvmChain {
     inbox: Vec<Message>,
     ethereum_txs: Vec<EthereumTx>,
     pub payers: HashMap<EvmAddress, Payer>,
+    /// When each transaction of a payer got into a block there.
+    paid_at: HashMap<EvmAddress, Vec<u64>>,
     pub ethereum_price: u128,
     /// Ethereum takes no transaction of these programs into a block.
     pub ethereum_full: bool,
@@ -302,6 +344,7 @@ impl EvmChain {
             inbox: Vec::new(),
             ethereum_txs: Vec::new(),
             payers: HashMap::new(),
+            paid_at: HashMap::new(),
             ethereum_price: GWEI,
             ethereum_full: false,
             queue: Vec::new(),
@@ -446,6 +489,7 @@ impl EvmChain {
             secret,
             gas_limit: 2_000_000,
             max_fee: self.gas_price,
+            errand: None,
         };
         self.txs.push(tx);
         self.send(self.txs.len() - 1);
@@ -514,10 +558,71 @@ impl EvmChain {
             nonce: order.nonce,
             gas_limit: order.gas_limit,
             max_fee: order.max_fee,
-            force: order.passage.force,
-            number,
+            what: if order.passage.force {
+                EthereumTask::Force(number)
+            } else {
+                EthereumTask::Deposit(number)
+            },
         });
         ethereum_raw(self.ethereum_txs.len() - 1)
+    }
+
+    /// Signs an errand for one of the two chains.
+    pub fn sign_errand(&mut self, order: &ErrandOrder<'_>) -> Vec<u8> {
+        let errand = order.errand.clone();
+        if errand.on_ethereum {
+            self.ethereum_txs.push(EthereumTx {
+                payer: errand.account,
+                nonce: order.nonce,
+                gas_limit: order.gas_limit,
+                max_fee: order.max_fee,
+                what: EthereumTask::Send(order.eth),
+            });
+            return ethereum_raw(self.ethereum_txs.len() - 1);
+        }
+        self.txs.push(Tx {
+            account: errand.account,
+            nonce: order.nonce,
+            call: Call::Errand,
+            terms: EscrowTerms {
+                buyer: [0; 20],
+                seller: [0; 20],
+                asset: [0; 20],
+                amount: 0,
+                buyer_key: [0; 32],
+                seller_key: [0; 32],
+                t1: 0,
+                t2: 0,
+                deal_id: [0; 32],
+            },
+            open_between: (0, 0),
+            secret: None,
+            gas_limit: order.gas_limit,
+            max_fee: order.max_fee,
+            errand: Some((errand, order.eth)),
+        });
+        (self.txs.len() as u64 - 1).to_be_bytes().to_vec()
+    }
+
+    pub fn account(&self, account: &EvmAddress, on_ethereum: bool) -> AccountView {
+        if on_ethereum {
+            let Payer { nonce, eth } = self.payers[account];
+            let is_final = |time: &&u64| **time + ETHEREUM_LAG <= self.now;
+            let paid_at = self.paid_at.get(account).into_iter().flatten();
+            return AccountView {
+                nonce,
+                final_nonce: paid_at.filter(is_final).count() as u64,
+                eth,
+                gas_price: self.ethereum_price,
+            };
+        }
+        let [latest, fixed] = [&self.latest, &self.fixed].map(|state| &state.accounts[account]);
+        AccountView {
+            nonce: latest.nonce,
+            final_nonce: fixed.nonce,
+            eth: latest.eth,
+            gas_price: self.gas_price,
+        }
     }
 
     /// Ethereum takes it into a block at once, unless something is wrong with it.
@@ -526,14 +631,23 @@ impl EvmChain {
         let by = u64::from_be_bytes(raw[1..].try_into().unwrap()) as usize;
         let tx = self.ethereum_txs[by];
         let payer = self.payers.get_mut(&tx.payer).unwrap();
-        let payable = u128::from(tx.gas_limit) * tx.max_fee <= payer.eth;
+        let value = if let EthereumTask::Send(eth) = tx.what {
+            eth
+        } else {
+            0
+        };
+        let payable = u128::from(tx.gas_limit) * tx.max_fee + value <= payer.eth;
         if self.ethereum_full || payer.nonce != tx.nonce || tx.max_fee < self.ethereum_price || !payable {
             return;
         }
         payer.nonce += 1;
-        payer.eth -= GAS_USED * self.ethereum_price;
-        let own = |m: &Message| m.by.is_some() && m.number == tx.number;
-        if tx.force {
+        payer.eth -= GAS_USED * self.ethereum_price + value;
+        self.paid_at.entry(tx.payer).or_default().push(self.now);
+        let (EthereumTask::Deposit(number) | EthereumTask::Force(number)) = tx.what else {
+            return;
+        };
+        let own = |m: &Message| m.by.is_some() && m.number == number;
+        if matches!(tx.what, EthereumTask::Force(_)) {
             let last = self
                 .inbox
                 .iter()
@@ -546,7 +660,7 @@ impl EvmChain {
             return;
         }
         // Only what had no effect may be paid for again.
-        let carried = &self.txs[tx.number];
+        let carried = &self.txs[number];
         let used = self.latest.accounts[&carried.account].nonce > carried.nonce;
         let known = self.inbox.iter().rev().find(|m| own(m));
         let over = known.is_none_or(|m| m.taken.is_some_and(|taken| self.now >= taken + NO_EFFECT_AFTER));
@@ -556,7 +670,7 @@ impl EvmChain {
         );
         self.inbox.push(Message {
             sent: self.now,
-            number: tx.number,
+            number,
             by: Some(by),
             forced: false,
             taken: None,
@@ -571,8 +685,13 @@ impl EvmChain {
             .get(&place.account)
             .cloned()
             .unwrap_or_default();
+        let escrow = place
+            .escrow
+            .and_then(|(address, _)| self.latest.escrows.get(&address));
+        let frozen = |escrow: &Escrow| escrow.terms.asset != [0; 20] && (self.paused || escrow.frozen);
         EvmView {
             chain_id: ARBITRUM_ONE,
+            payable: !escrow.is_some_and(frozen),
             latest: self.latest.snapshot(self.latest_time, place),
             fixed: self.fixed.snapshot(self.fixed_time, place),
             alive: match self.now {

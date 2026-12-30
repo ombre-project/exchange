@@ -2,9 +2,12 @@
 //! Servers that answer in every wrong way. Nothing of that may do more than bring an error.
 
 use super::*;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -16,17 +19,29 @@ struct Fake {
     asked: Arc<Mutex<Vec<(usize, String, String)>>>,
 }
 
+/// A connection with or without TLS.
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
 impl Fake {
     fn new(answers: Vec<String>) -> Self {
+        Self::with(answers, "http", |stream| Box::new(stream))
+    }
+
+    /// Makes something of every connection before it answers there.
+    fn with(
+        answers: Vec<String>,
+        scheme: &str,
+        accept: impl Fn(TcpStream) -> Box<dyn Stream> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{scheme}://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let requests = asked.clone();
         std::thread::spawn(move || {
             let mut answers = answers.into_iter();
             for (number, stream) in listener.incoming().enumerate() {
-                let stream = stream.unwrap();
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new(accept(stream.unwrap()));
                 'connection: loop {
                     let (mut head, mut length) = (String::new(), 0);
                     while !head.ends_with("\r\n\r\n") {
@@ -45,7 +60,7 @@ impl Fake {
                     let Some(answer) = answers.next() else {
                         return;
                     };
-                    if answer.is_empty() || (&stream).write_all(answer.as_bytes()).is_err() {
+                    if answer.is_empty() || reader.get_mut().write_all(answer.as_bytes()).is_err() {
                         break;
                     }
                 }
@@ -165,7 +180,7 @@ fn a_bad_answer_is_an_error() {
     );
     let result = json!({"id": 0, "result": 1}).to_string();
     let wrong = call(with_status("400 Bad Request", "", &result)).unwrap_err();
-    assert_eq!(wrong, "URL: HTTP status 400 Bad Request");
+    assert_eq!(wrong, "URL: HTTP status 400 Bad Request (0)");
     let error = json!({"id": 0, "error": {"message": "x".repeat(1000)}});
     assert_eq!(call(ok(error)).unwrap_err().len(), "URL:  (0)".len() + 300);
 }
@@ -209,7 +224,6 @@ fn every_request_of_a_list_needs_its_answer() {
         (json!([one, {"result": "b"}]), "this is no answer to the request"),
         (json!([one, null]), "this is no answer to the request"),
         (json!([one, refused]), "no (7)"),
-        (refused, "no (7)"),
         (one.clone(), "no list of answers"),
         (json!("text"), "no list of answers"),
     ] {
@@ -221,6 +235,222 @@ fn every_request_of_a_list_needs_its_answer() {
         Fake::new(vec![]).server(None).batch(&[]).unwrap(),
         Vec::<Value>::new()
     );
+}
+
+#[test]
+fn a_server_gets_as_many_requests_at_once_as_it_takes() {
+    // This one takes three at most. That is known after the first list, and it stays known.
+    let refused = |_: usize| ok(json!({"id": null, "error": {"code": 31, "message": "three at most"}}));
+    let answers = |count: usize| {
+        let answers = (0..count).map(|id| json!({"id": id, "result": count}));
+        ok(Value::Array(answers.collect()))
+    };
+    let single = |_: usize| ok(json!({"id": 0, "result": 1}));
+    let fake = Fake::new(vec![
+        refused(10),
+        refused(5),
+        answers(2),
+        answers(2),
+        answers(2),
+        answers(2),
+        answers(2),
+        answers(2),
+        single(1),
+    ]);
+    let mut server = fake.server(None);
+    let requests: Vec<_> = (0..10).map(|n| ("method", json!([n]))).collect();
+    assert_eq!(server.batch(&requests).unwrap(), vec![json!(2); 10]);
+    assert_eq!(server.batch(&requests[..3]).unwrap(), [2, 2, 1]);
+    let bodies: Vec<Value> = {
+        let asked = fake.asked.lock().unwrap();
+        asked
+            .iter()
+            .map(|(_, _, body)| serde_json::from_str(body).unwrap())
+            .collect()
+    };
+    let lengths: Vec<_> = bodies.iter().map(|body| body.as_array().map(Vec::len)).collect();
+    let two = Some(2);
+    assert_eq!(lengths, [Some(10), Some(5), two, two, two, two, two, two, None]);
+    let numbers = bodies[2..7].iter().flat_map(|body| body.as_array().unwrap());
+    let numbers: Vec<_> = numbers.map(|request| request["params"][0].clone()).collect();
+    assert_eq!(numbers, (0..10).map(|n| json!(n)).collect::<Vec<_>>());
+
+    // This one takes no lists at all. If it refuses a single request, that is an error.
+    let error = with_status(
+        "400 Bad Request",
+        "",
+        &json!({"error": {"code": 1, "message": "no"}}).to_string(),
+    );
+    let fake = Fake::new(vec![refused(2), single(1), single(1), error]);
+    let mut server = fake.server(None);
+    assert_eq!(server.batch(&requests[..2]).unwrap(), [1, 1]);
+    let error = NoAnswer::from(server.batch(&requests[..2]).unwrap_err()).0;
+    assert!(error.ends_with("no (1)"), "{error}");
+
+    // Others say it in other ways: with a list that only has the reason, or with nothing but the status.
+    let reason = ok(json!([{"id": 0, "error": {"code": 31, "message": "two at most"}}]));
+    for refusal in [
+        reason,
+        with_status("400 Bad Request", "", "no lists"),
+        with_status("413 Payload Too Large", "", ""),
+    ] {
+        let fake = Fake::new(vec![refusal, single(1), single(1)]);
+        assert_eq!(fake.server(None).batch(&requests[..2]).unwrap(), [1, 1]);
+    }
+    // But a server that only does not work now is asked for the same list the next time.
+    let fake = Fake::new(vec![with_status("502 Bad Gateway", "", ""), answers(2)]);
+    let mut server = fake.server(None);
+    assert!(server.batch(&requests[..2]).is_err());
+    assert_eq!(server.batch(&requests[..2]).unwrap(), [2, 2]);
+}
+
+// ------------------------------------------------------------------------------------------- Other computers
+
+/// A server with TLS. All certificates for the tests belong to the same key, which is no secret.
+fn with_tls(certificate: &'static [u8], answers: Vec<String>) -> Fake {
+    let key = [
+        &b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20"[..],
+        &[2; 32],
+    ];
+    let key = PrivatePkcs8KeyDer::from(key.concat());
+    let certificate = CertificateDer::from_pem_slice(certificate).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key.into())
+        .unwrap();
+    let config = Arc::new(config);
+    Fake::with(answers, "https", move |stream| {
+        let connection = ServerConnection::new(config.clone()).unwrap();
+        Box::new(StreamOwned::new(connection, stream))
+    })
+}
+
+const ROOT: &[u8] = include_bytes!("certificates/root.pem");
+const GOOD: &[u8] = include_bytes!("certificates/good.pem");
+
+fn trusts(root: &'static [u8]) -> impl FnOnce() -> Result<Vec<Certificate<'static>>, NoAnswer> {
+    || Ok(vec![Certificate::from_pem(root).unwrap()])
+}
+
+#[test]
+fn another_computer_must_prove_who_it_is() {
+    let good = || ok(json!({"id": 0, "result": "secret"}));
+    let ask = |certificate, root| {
+        let fake = with_tls(certificate, vec![good(), good()]);
+        let mut server = Server::with_roots(&fake.url, "/key", None, TIMEOUT, trusts(root)).unwrap();
+        let results = [(); 2].map(|()| server.call("method", json!([])));
+        let asked = fake.asked.lock().unwrap().len();
+        let result = results.into_iter().collect::<Result<Vec<_>, _>>();
+        (result.map_err(|failure| NoAnswer::from(failure).0), asked)
+    };
+    assert_eq!(ask(GOOD, ROOT), (Ok(vec![json!("secret"); 2]), 2));
+    for (certificate, reason) in [
+        (
+            &include_bytes!("certificates/other-name.pem")[..],
+            "not valid for name",
+        ),
+        (include_bytes!("certificates/expired.pem"), "expired"),
+        (include_bytes!("certificates/stranger.pem"), "BadSignature"),
+    ] {
+        let (result, asked) = ask(certificate, ROOT);
+        let error = result.unwrap_err();
+        assert!(error.contains(reason), "{reason}: {error}");
+        assert_eq!(asked, 0, "{reason}: nothing may be sent to it");
+    }
+    // The certificate is good, but this computer does not trust the one who has signed it.
+    let (result, asked) = ask(GOOD, include_bytes!("certificates/good.pem"));
+    assert!(result.is_err() && asked == 0, "{result:?}");
+}
+
+#[test]
+fn the_certificates_of_the_system_are_used() {
+    // Whatever they are, nobody has signed the certificate for this test.
+    let fake = with_tls(GOOD, vec![ok(json!({"id": 0, "result": 1}))]);
+    let error = match Server::new(&fake.url, "", None, TIMEOUT) {
+        Ok(mut server) => NoAnswer::from(server.call("method", json!([])).unwrap_err()).0,
+        Err(error) => error.0,
+    };
+    assert!(
+        error.contains("UnknownIssuer") || error.contains("ca-certificates"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_key_in_the_url_is_never_shown() {
+    let fake = with_tls(GOOD, vec![with_status("500 Oh", "", ""), String::new()]);
+    let url = format!("{}/v2/my-secret-key?dkey=another", fake.url);
+    let mut server = Server::with_roots(&url, "", None, TIMEOUT, trusts(ROOT)).unwrap();
+    for _ in 0..2 {
+        let error = NoAnswer::from(server.call("method", json!([])).unwrap_err()).0;
+        assert!(error.starts_with(&format!("{}: ", fake.url)), "{error}");
+        assert!(!error.contains("secret") && !error.contains("dkey"), "{error}");
+    }
+    let head = fake.asked.lock().unwrap()[0].1.clone();
+    assert!(
+        head.starts_with("post /v2/my-secret-key?dkey=another http/1.1"),
+        "{head}"
+    );
+    // Not even a URL that is wrong
+    let error = Server::new("ftp://host/my-secret-key", "", None, TIMEOUT)
+        .err()
+        .unwrap()
+        .0;
+    assert!(error.starts_with("ftp://host: only https://HOST"), "{error}");
+}
+
+#[test]
+fn only_safe_urls_are_possible() {
+    for (url, expected) in [
+        ("http://127.0.0.1:1", "http://127.0.0.1:1"),
+        ("http://127.0.0.1:65535/path", "http://127.0.0.1:65535"),
+        ("https://example.com", "https://example.com"),
+        ("https://example.com/", "https://example.com"),
+        ("https://example.com:444/key?a=b&c=d", "https://example.com:444"),
+        ("https://1.2.3.4/key", "https://1.2.3.4"),
+        ("https://[::1]:8/key", "https://[::1]:8"),
+    ] {
+        assert_eq!(name(url).as_deref(), Some(expected), "{url}");
+    }
+    for url in [
+        "",
+        "https",
+        "https://",
+        "https:///key",
+        "example.com",
+        "//example.com",
+        "http://127.0.0.1",
+        "http://127.0.0.1/",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:x",
+        "http://127.0.0.2:80",
+        "http://localhost:80",
+        "http://example.com",
+        "http://example.com:80",
+        "http://127.0.0.1.example.com:80",
+        "http://127.0.0.1:80@example.com",
+        "http://127.0.0.1:80@example.com:80",
+        "https://user@example.com",
+        "https://user:password@example.com",
+        "https://example.com#key",
+        "https://example.com\\@other.com",
+        "https://example.com:0",
+        "https://example.com:",
+        "https://example.com:0444",
+        "https://example.com.",
+        "https://Example.com",
+        "https://example.com/a b",
+        "https://example.com/\u{e9}",
+        "HTTPS://example.com",
+        "ftp://127.0.0.1:80",
+        "file:///etc/passwd",
+    ] {
+        assert_eq!(name(url), None, "{url}");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ The login

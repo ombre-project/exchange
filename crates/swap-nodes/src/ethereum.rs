@@ -5,8 +5,8 @@
 //! it does not do that, everybody can force it to, about 24 hours later. `docs/protocol.md` explains this in section 9.
 
 use crate::abi::{self, Data};
-use crate::source::{Read, Source};
-use crate::tx::{Accounts, Transaction};
+use crate::source::{Block, Read, Source};
+use crate::tx::Transaction;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use swap_engine::*;
@@ -20,6 +20,16 @@ const NO_EFFECT_AFTER: u64 = 1800;
 const LEAST_TIP: u128 = 20_000_000;
 /// The first byte of a message in the inbox that is a signed transaction.
 const SIGNED_TRANSACTION: u8 = 4;
+
+/// What one unit of gas costs in the next block. That can be an eighth more than in this one.
+fn price(block: &Block) -> u128 {
+    (block.gas_price / 8 * 9).saturating_add(LEAST_TIP)
+}
+
+/// What a block's maker gets for one unit of gas, if the sender allows this much altogether.
+pub(crate) fn tip(max_fee: u128) -> u128 {
+    max_fee / 20
+}
 
 pub(crate) struct Ethereum {
     source: Source,
@@ -69,11 +79,30 @@ impl Ethereum {
         let value = |n: usize| values[n].first().and_then(abi::number).unwrap_or(u128::MAX);
         Ok(EthereumView {
             time: fixed.time,
-            // The next block can cost an eighth more.
-            gas_price: (latest.gas_price / 8 * 9).saturating_add(LEAST_TIP),
+            gas_price: price(&latest),
             nonce: value(0).try_into().unwrap_or(u64::MAX),
             eth: value(1),
         })
+    }
+
+    /// Reads an account for an errand.
+    pub(crate) fn account(&mut self, account: &EvmAddress) -> Result<AccountView, NoAnswer> {
+        let (latest, fixed) = self.source.heads()?;
+        let now = self
+            .source
+            .read(&latest, &[Read::Nonce(*account), Read::Eth(*account)])?;
+        let before = self.source.read(&fixed, &[Read::Nonce(*account)])?;
+        let value = |words: &[Word]| words.first().and_then(abi::number).unwrap_or(u128::MAX);
+        Ok(AccountView {
+            nonce: value(&now[0]).try_into().unwrap_or(u64::MAX),
+            final_nonce: value(&before[0]).try_into().unwrap_or(0),
+            eth: value(&now[1]),
+            gas_price: price(&latest),
+        })
+    }
+
+    pub(crate) fn source(&mut self) -> &mut Source {
+        &mut self.source
     }
 
     pub(crate) fn passage(&mut self, raw: &[u8], deposits: &[Word]) -> Result<Option<Passage>, NoAnswer> {
@@ -104,11 +133,17 @@ impl Ethereum {
                 .word(&message.time)
                 .word(&message.base_fee)
                 .word(&message.sender)
-                .word(&message.data_hash);
-            return Ok(Some(Passage {
+                .word(&message.data_hash)
+                .end();
+            // Some versions of the contract count the seconds, too, and only the contract itself knows all its rules.
+            // So try it first, because a transaction that it refuses costs as much as one that works.
+            let works = self
+                .source
+                .try_call(&latest, &self.payer, &sequencer_inbox, &data)?;
+            return Ok(works.map(|_| Passage {
                 force: true,
                 to: sequencer_inbox,
-                data: data.end(),
+                data,
             }));
         }
         // Arbitrum has taken all of them. If it did that just now, their transaction will be in a block soon.
@@ -127,7 +162,7 @@ impl Ethereum {
         }))
     }
 
-    fn number(&mut self, block: &crate::source::Block, read: Read) -> Result<u64, NoAnswer> {
+    fn number(&mut self, block: &Block, read: Read) -> Result<u64, NoAnswer> {
         let words = self.source.read(block, &[read])?;
         let number = words[0]
             .first()
@@ -165,18 +200,26 @@ impl Ethereum {
         })
     }
 
-    pub(crate) fn sign(&self, order: &EthereumOrder<'_>, accounts: &Accounts) -> Result<Signed, NoAnswer> {
-        let tx = Transaction {
+    /// The account that pays here.
+    pub(crate) fn payer(&self) -> EvmAddress {
+        self.payer
+    }
+
+    pub(crate) fn chain_id(&self) -> u64 {
+        self.inbox.ethereum
+    }
+
+    pub(crate) fn transaction(&self, order: &EthereumOrder<'_>) -> Transaction {
+        Transaction {
             chain_id: self.inbox.ethereum,
             nonce: order.nonce,
-            tip: order.max_fee / 20,
+            tip: tip(order.max_fee),
             max_fee: order.max_fee,
             gas_limit: order.gas_limit,
             to: order.passage.to,
             value: 0,
             data: order.passage.data.clone(),
-        };
-        accounts.sign(&self.payer, &tx)
+        }
     }
 
     pub(crate) fn send(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {

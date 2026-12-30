@@ -61,13 +61,15 @@ mod joint;
 mod keys;
 mod network;
 mod proof;
+mod wallet;
 
 pub use deal::{
     ARBITRUM_ONE, Deal, DealError, DealId, EvmAddress, OMB_CONFIRMATIONS, Role, T1_SECONDS, T2_SECONDS,
 };
-pub use escrow::EscrowTerms;
+pub use escrow::{EscrowTerms, deployed, implementation};
 pub use hash::Word;
 pub use joint::JointAccount;
 pub use keys::{JointSpendKey, JointViewKey, KeyError, PublicShare, SecretKey, SpendShare, ViewShare, kind};
 pub use network::Network;
 pub use proof::KeyProof;
+pub use wallet::{account_key, backup_key};

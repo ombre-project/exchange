@@ -146,7 +146,10 @@ fn events_are_found_however_few_blocks_a_source_allows() {
             let here = places.iter().filter(|place| (from..=to).contains(place));
             let event = |place: &u64| {
                 let topic = abi::word_of(u128::from(*place));
-                json!({"address": hex(&CONTRACT), "topics": [hex(&topic)], "data": "0x"})
+                json!({
+                    "address": hex(&CONTRACT), "topics": [hex(&topic)], "data": "0x",
+                    "blockNumber": format!("{place:#x}"),
+                })
             };
             json!({"result": here.map(event).collect::<Vec<_>>()})
         });
@@ -166,14 +169,38 @@ fn events_are_found_however_few_blocks_a_source_allows() {
                 last == TO || last - next >= limit * 19,
                 "{limit}: only from {next} to {last}"
             );
-            found.extend(
-                events
-                    .iter()
-                    .map(|event| abi::number(&event.topics[0]).unwrap() as u64),
-            );
+            for event in events {
+                assert_eq!(abi::number(&event.topics[0]), Some(event.block.into()));
+                found.push(event.block);
+            }
             next = last + 1;
         }
         assert_eq!(found, places[..6], "{limit} blocks at once");
+    }
+}
+
+#[test]
+fn an_event_that_nobody_asked_for_is_an_error() {
+    const CONTRACT: EvmAddress = [7; 20];
+    let good = json!({"address": hex(&CONTRACT), "topics": [], "data": "0x", "blockNumber": "0x5"});
+    let read = |field: &str, value: Value| {
+        let mut event = good.clone();
+        event[field] = value;
+        let mut source = source(move |_| json!({"result": [event]}));
+        source.events(&CONTRACT, &json!([]), 4, 6).is_ok()
+    };
+    for (field, value, expected) in [
+        ("blockNumber", json!("0x4"), true),
+        ("blockNumber", json!("0x6"), true),
+        ("blockNumber", json!("0x3"), false),
+        ("blockNumber", json!("0x7"), false),
+        ("blockNumber", Value::Null, false),
+        ("address", json!(hex(&[8; 20])), false),
+        ("topics", json!(["0x1"]), false),
+        ("topics", Value::Null, false),
+        ("data", json!("0x12"), false),
+    ] {
+        assert_eq!(read(field, value.clone()), expected, "{field}: {value}");
     }
 }
 

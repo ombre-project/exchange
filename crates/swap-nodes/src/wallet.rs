@@ -44,6 +44,7 @@ pub struct OmbreSettings {
 /// One running `ombre-wallet-rpc`. It has at most one wallet open at a time.
 pub(crate) struct Wallet {
     process: Child,
+    port: u16,
     server: Server,
     files: PathBuf,
 }
@@ -131,6 +132,7 @@ impl Wallet {
         let url = format!("http://127.0.0.1:{port}");
         let mut wallet = Self {
             process,
+            port,
             server: Server::new(&url, "/json_rpc", Some(login), TIMEOUT)?,
             files,
         };
@@ -161,6 +163,11 @@ impl Wallet {
 
     pub(crate) fn call(&mut self, method: &str, parameters: Value) -> Result<Value, Failure> {
         self.server.call(method, parameters)
+    }
+
+    /// Whether the program has ended, for example because the computer had no memory left for it.
+    pub(crate) fn is_gone(&self) -> bool {
+        is_free(self.port)
     }
 
     pub(crate) fn error(&self, what: &str) -> NoAnswer {

@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use swap_engine::*;
 use swap_keys::*;
 use swap_nodes::*;
@@ -111,6 +112,9 @@ impl Bench {
         *old = self.node.user(name);
     }
 }
+
+/// What is not worth a transaction, as in the program.
+const DUST: u64 = OMB / 100;
 
 fn omb(amount: u64, blocks_after: Option<u32>) -> Incoming {
     Incoming {
@@ -326,6 +330,56 @@ fn strange_payments_are_seen_as_what_they_are() {
 
 #[test]
 #[ignore = "needs ombred and ombre-wallet-rpc"]
+fn dust_does_not_get_in_the_way() {
+    // Somebody sends amounts to the joint address that are not worth the fee, before the payment can be spent and also
+    // later. This is a small swap, so they are more than a hundredth of it.
+    let (payment, dust) = (OMB / 5, OMB / 250);
+    let mut bench = Bench::new("dust");
+    let address = bench.address.clone();
+    bench.pay(&address, OMB / 10_000);
+    bench.mine(1);
+    bench.pay(&address, dust);
+    bench.mine(9);
+    bench.pay(&address, payment);
+    let to = bench.buyer.new_address().unwrap();
+    for _ in 0..10 {
+        bench.mine(1);
+        assert_eq!(bench.collect(&to), Ok(None));
+    }
+    bench.pay(&address, dust);
+    let mut blocks = 0;
+    while bench.collect(&to).unwrap().is_none() {
+        bench.mine(1);
+        blocks += 1;
+    }
+    assert_eq!(blocks, 11, "none of it takes any time");
+    let got = bench.buyer.balance().unwrap() + OMB / 10; // the program always keeps this much for fees
+    println!("{got} of {payment}, so the fee was {}", payment - got);
+    assert!((payment - DUST / 4..payment).contains(&got), "{got}");
+}
+
+#[test]
+#[ignore = "needs ombred and ombre-wallet-rpc"]
+fn the_payment_comes_before_everything_else() {
+    // Somebody has sent a little more than dust there before. Even if that could not pay its fee one day, the payment
+    // must not wait for it. After the payment, it is not worth another transaction.
+    let (payment, gift) = (2 * OMB, DUST / 2 * 3);
+    let mut bench = Bench::new("order");
+    let address = bench.address.clone();
+    bench.pay(&address, gift);
+    bench.mine(9);
+    bench.pay(&address, payment);
+    bench.mine(10);
+    let to = bench.buyer.new_address().unwrap();
+    while bench.collect(&to).unwrap().is_none() {
+        bench.mine(1);
+    }
+    let got = bench.buyer.balance().unwrap() + OMB / 10; // the program always keeps this much for fees
+    assert!((payment - DUST / 4..payment).contains(&got), "{got}");
+}
+
+#[test]
+#[ignore = "needs ombred and ombre-wallet-rpc"]
 fn a_proof_shows_omb_that_are_not_spent() {
     let mut bench = Bench::new("proof");
     let proof = bench.seller.prove_reserve(100 * OMB, "a swap").unwrap();
@@ -481,14 +535,22 @@ fn only_what_the_node_says_about_itself_counts() {
     assert_eq!(other.nettype, "mainnet");
     let height = says("\"height\": 1,", "\"height\": 77,").unwrap();
     assert_eq!(height.height, 77);
-    // A node that has not finished can ask a stranger's node instead.
     for (old, new, error) in [
+        // A node that has not finished can ask a stranger's node instead.
         ("\"untrusted\": false", "\"untrusted\": true", "another node"),
         (
             "\"was_bootstrap_ever_used\": false",
             "\"was_bootstrap_ever_used\": true",
             "another node",
         ),
+        // Two chains exist, and nobody can tell yet which one will count.
+        (
+            "\"refused_height\": 0",
+            "\"refused_height\": 712",
+            "refuses a chain with more work, up to height 712",
+        ),
+        // Before Ombre's commit 3.22, a node could not tell.
+        ("\"refused_height\"", "\"refused\"", "no number `refused_height`"),
         ("\"height\": 1,", "\"height\": -1,", "no number `height`"),
         (
             "\"nettype\": \"fakechain\"",
@@ -550,6 +612,84 @@ fn nobody_else_can_use_the_wallets() {
 
 #[test]
 #[ignore = "needs ombred and ombre-wallet-rpc"]
+fn the_words_bring_a_wallet_back() {
+    let mut bench = Bench::new("words");
+    let (words, key) = (bench.seller.words().unwrap(), bench.seller.spend_key().unwrap());
+    let (address, funds) = (bench.seller.address().unwrap(), bench.seller.funds().unwrap());
+    assert_eq!(words.split(' ').count(), 25);
+    assert!(funds.0 > 799 * OMB && funds.0 == funds.1, "{funds:?}");
+    let mut other = OmbreNodes::start(bench.node.settings("other")).unwrap();
+    let wrong = words.replacen(' ', " x", 1);
+    assert!(other.restore_wallet("wallet", "", &wrong, 0).is_err());
+    assert!(other.words().is_err());
+    other
+        .restore_wallet("wallet", "another password", &words, 0)
+        .unwrap();
+    assert_eq!(*other.words().unwrap(), *words);
+    assert_eq!(other.spend_key().unwrap(), key);
+    assert_eq!(
+        (other.address().unwrap(), other.funds().unwrap()),
+        (address, funds)
+    );
+    // The secret spend key is what its name says: the public one is a part of the address.
+    let share = SpendShare::from_bytes(&key).unwrap();
+    assert_eq!(share.to_bytes(), key);
+
+    // OMB go somewhere else: a part of them first, and then the rest.
+    let there = bench.buyer.address().unwrap();
+    let sent = other.send_omb(&there, Some(5 * OMB)).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(other.send_omb("nonsense", Some(1)).is_err());
+    bench.mine(11);
+    assert_eq!(bench.buyer.funds().unwrap(), (5 * OMB, 5 * OMB));
+    let sent = other.send_omb(&there, None).unwrap();
+    assert!(!sent.is_empty());
+    bench.mine(1);
+    let (all, unlocked) = bench.buyer.funds().unwrap();
+    assert!(all > 799 * OMB && unlocked == 5 * OMB, "{all} {unlocked}");
+    assert_eq!(other.funds().unwrap(), (0, 0));
+    // The engine leaves a part of the balance for the fee of a payment.
+    assert_eq!(bench.buyer.balance(), Ok(5 * OMB - OMB / 10));
+}
+
+#[test]
+#[ignore = "needs ombred and ombre-wallet-rpc"]
+fn wallet_programs_that_end_are_started_again() {
+    let mut bench = Bench::new("ended");
+    bench.pay(&bench.address.clone(), OMB);
+    bench.mine(3);
+    assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, Some(2))]));
+    let before = bench.seller.funds().unwrap();
+    // The computer has no memory left, and ends both programs of each side.
+    for process in std::fs::read_dir("/proc").unwrap().filter_map(Result::ok) {
+        let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
+        let line = String::from_utf8_lossy(&line).into_owned();
+        let own = bench.node.folder.join("seller");
+        let own = line.contains(own.to_str().unwrap())
+            || line.contains(own.with_file_name("buyer").to_str().unwrap());
+        if own && !line.starts_with("sh\0") {
+            let id = process.file_name();
+            assert!(
+                std::process::Command::new("kill")
+                    .arg("-9")
+                    .arg(id)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(bench.seller.funds().is_err());
+    // The engine asks the node before it does anything else.
+    bench.seller.node().unwrap();
+    bench.buyer.node().unwrap();
+    assert_eq!(bench.seller.funds().unwrap(), before);
+    assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, Some(2))]));
+}
+
+#[test]
+#[ignore = "needs ombred and ombre-wallet-rpc"]
 fn a_node_can_ask_for_a_login() {
     let folder = folder("login");
     let node = Ombred::start_with(&folder, &["--rpc-login", "somebody:a password"]);
@@ -604,7 +744,9 @@ fn what_cannot_work_is_reported() {
         ..node.settings("c")
     })
     .unwrap();
-    assert!(nodes.node().is_err());
+    assert_eq!(nodes.problem(), None);
+    let error = nodes.node().unwrap_err();
+    assert_eq!(nodes.problem(), Some(&*error.0));
     assert!(nodes.balance().unwrap_err().0.contains("No wallet file"));
     assert!(nodes.open_wallet("wallet", "").is_err());
     nodes.create_wallet("wallet", "right").unwrap();
@@ -617,6 +759,15 @@ fn what_cannot_work_is_reported() {
     );
     assert!(nodes.balance().is_err());
     drop(nodes);
+    // A wallet from before opens even if the node is not there yet, for example after a restart of the computer.
+    let mut nodes = OmbreNodes::start(OmbreSettings {
+        node_port: free_port(),
+        ..node.settings("c")
+    })
+    .unwrap();
+    nodes.open_wallet("wallet", "right").unwrap();
+    assert!(nodes.address().is_ok() && nodes.spend_key().is_ok());
+    drop(nodes);
     let mut nodes = OmbreNodes::start(node.settings("c")).unwrap();
     assert!(
         nodes
@@ -627,4 +778,5 @@ fn what_cannot_work_is_reported() {
     );
     nodes.open_wallet("wallet", "right").unwrap();
     assert_eq!(nodes.balance(), Ok(0));
+    assert!(nodes.node().is_ok() && nodes.problem().is_none());
 }

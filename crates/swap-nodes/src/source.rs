@@ -48,6 +48,8 @@ impl Block {
 
 /// An event of a contract.
 pub(crate) struct Event {
+    /// The number of its block.
+    pub(crate) block: u64,
     pub(crate) topics: Vec<Word>,
     pub(crate) data: Vec<Word>,
 }
@@ -60,6 +62,8 @@ pub(crate) enum Read {
     Eth(EvmAddress),
     /// How many transactions an account has made.
     Nonce(EvmAddress),
+    /// Whether there is a contract: one word if there is one, and nothing otherwise.
+    Contract(EvmAddress),
 }
 
 pub(crate) struct Source {
@@ -78,12 +82,12 @@ impl Source {
         })
     }
 
-    pub(crate) fn url(&self) -> &str {
-        self.server.url()
+    pub(crate) fn name(&self) -> &str {
+        self.server.name()
     }
 
     pub(crate) fn error(&self, what: impl fmt::Display) -> NoAnswer {
-        NoAnswer(format!("{}: {what}", self.url()))
+        NoAnswer(format!("{}: {what}", self.name()))
     }
 
     /// The newest block and the newest final one, if the source belongs to the right chain.
@@ -133,17 +137,47 @@ impl Source {
             }
             Read::Eth(account) => ("eth_getBalance", json!([hex(account), block.exactly()])),
             Read::Nonce(account) => ("eth_getTransactionCount", json!([hex(account), block.exactly()])),
+            Read::Contract(address) => ("eth_getCode", json!([hex(address), block.exactly()])),
         });
         let requests: Vec<Request<'_>> = requests.collect();
         let answers = self.server.batch(&requests)?;
         let words = answers.iter().zip(what).map(|(answer, read)| {
             let words = match read {
                 Read::Call(..) => abi::words_in(answer),
+                Read::Contract(_) => match answer.as_str() {
+                    Some("0x") => Some(Vec::new()),
+                    Some(code) if code.starts_with("0x") => Some(vec![[0; 32]]),
+                    _ => None,
+                },
                 _ => abi::quantity(answer).map(|number| vec![abi::word_of(number)]),
             };
             words.ok_or(self.error("an answer that cannot be read"))
         });
         words.collect()
+    }
+
+    /// Tries what a transaction of `from` would do after this block. `None`: the contract would refuse it.
+    pub(crate) fn try_call(
+        &mut self,
+        block: &Block,
+        from: &EvmAddress,
+        to: &EvmAddress,
+        data: &[u8],
+    ) -> Result<Option<Vec<Word>>, NoAnswer> {
+        let call = json!({"from": hex(from), "to": hex(to), "data": hex(data)});
+        match self.server.call("eth_call", json!([call, block.exactly()])) {
+            Ok(answer) => {
+                let words = abi::words_in(&answer);
+                words.map(Some).ok_or(self.error("an answer that cannot be read"))
+            }
+            // Most nodes have the number 3 for that, and all of them say it with this word.
+            Err(Failure::Refused { code, message, .. })
+                if code == 3 || message.to_lowercase().contains("revert") =>
+            {
+                Ok(None)
+            }
+            Err(failure) => Err(failure.into()),
+        }
     }
 
     /// The events of a contract with these topics, from the block `from` to the block `to`. If that takes too many
@@ -180,10 +214,13 @@ impl Source {
                     .ok_or(self.error("an event without topics"))?;
                 let topics: Option<Vec<Word>> = topics.iter().map(abi::word_in).collect();
                 let own = abi::address_in(&event["address"]) == Some(*contract);
-                let (Some(topics), Some(data), true) = (topics, abi::words_in(&event["data"]), own) else {
+                let block = abi::small_quantity(&event["blockNumber"]);
+                let block = block.filter(|block| own && (next..=last).contains(block));
+                let (Some(block), Some(topics), Some(data)) = (block, topics, abi::words_in(&event["data"]))
+                else {
                     return Err(self.error("an event that cannot be read"));
                 };
-                found.push(Event { topics, data });
+                found.push(Event { block, topics, data });
             }
             if last == to {
                 return Ok((found, to));
@@ -249,6 +286,21 @@ impl Source {
             }
             other => Ok(other.map(drop)?),
         }
+    }
+
+    /// How much gas a transaction would take now. An error can also say that the contract would refuse it.
+    pub(crate) fn estimate(
+        &mut self,
+        from: &EvmAddress,
+        to: &EvmAddress,
+        value: u128,
+        data: &[u8],
+    ) -> Result<u64, NoAnswer> {
+        let transaction = json!({
+            "from": hex(from), "to": hex(to), "value": format!("{value:#x}"), "data": hex(data),
+        });
+        let gas = self.server.call("eth_estimateGas", json!([transaction]))?;
+        abi::small_quantity(&gas).ok_or(self.error("no amount of gas"))
     }
 
     /// The receipts of these transactions, or null for each one that is in no block.

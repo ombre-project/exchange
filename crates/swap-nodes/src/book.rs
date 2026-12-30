@@ -25,8 +25,13 @@ pub(crate) struct Book {
     searched: u64,
     secret: Option<Word>,
     paid_out: bool,
-    /// The last block that was read, and what it showed.
-    last: Option<(Word, Snapshot)>,
+    /// The first block in which the payment can have left the escrow: the one with the claim or refund, or the one
+    /// after the last block in which it was still there.
+    from: u64,
+    /// The first block after which the escrow was empty, although no event says that it has paid.
+    until: Option<u64>,
+    /// The last block that was read, the factory in that look, and what they showed.
+    last: Option<(Word, EvmAddress, Snapshot)>,
 }
 
 impl Book {
@@ -37,13 +42,13 @@ impl Book {
         place: &Place<'_>,
         block: &Block,
     ) -> Result<Snapshot, NoAnswer> {
-        if let Some((hash, snapshot)) = &self.last
-            && *hash == block.hash
+        if let Some((hash, factory, snapshot)) = &self.last
+            && (*hash, *factory) == (block.hash, place.factory)
         {
             return Ok(snapshot.clone());
         }
         let snapshot = self.read(source, place, block, true)?;
-        self.last = Some((block.hash, snapshot.clone()));
+        self.last = Some((block.hash, place.factory, snapshot.clone()));
         Ok(snapshot)
     }
 
@@ -76,19 +81,25 @@ impl Book {
             opening: None,
             secret: None,
             paid_out: false,
+            factory: false,
         };
+        let mut reads = vec![Read::Call(place.factory, Data::new("IMPLEMENTATION()"))];
+        if let Some((escrow, terms)) = place.escrow {
+            reads.extend([
+                Read::Call(escrow, Data::new("state()")),
+                Read::Call(escrow, Data::new("openedAt()")),
+                Read::Call(escrow, Data::new("turn(Terms)").terms(terms)),
+                balance(&place.asset, escrow),
+            ]);
+        }
+        let values = source.read(block, &reads)?;
+        let implementation = values[0].first().and_then(abi::address);
+        snapshot.factory = implementation == Some(swap_keys::implementation(&place.factory));
         let Some((escrow, terms)) = place.escrow else {
             return Ok(snapshot);
         };
-        let reads = [
-            Read::Call(escrow, Data::new("state()")),
-            Read::Call(escrow, Data::new("openedAt()")),
-            Read::Call(escrow, Data::new("turn(Terms)").terms(terms)),
-            balance(&place.asset, escrow),
-        ];
-        let values = source.read(block, &reads)?;
         // As long as there is no contract, there are no words.
-        let [state, opened_at, turn] = [0, 1, 2].map(|n| match values[n][..] {
+        let [state, opened_at, turn] = [1, 2, 3].map(|n| match values[n][..] {
             [] => Some(0),
             [word] => abi::number(&word),
             _ => None,
@@ -105,23 +116,34 @@ impl Book {
         };
         let opened_at = opened_at.and_then(|time| u64::try_from(time).ok());
         snapshot.opened_at = opened_at.ok_or(source.error("the escrow has no valid time"))?;
-        snapshot.balance = amount(values[3].first());
+        snapshot.balance = amount(values[4].first());
         if snapshot.state == EscrowState::None {
             return Ok(snapshot);
         }
 
         snapshot.opening = Some(self.opening(source, place, terms, snapshot.opened_at, block)?);
         if matches!(snapshot.state, EscrowState::Claimed | EscrowState::Refunded) {
+            // An empty escrow has usually paid out, but some sources show the event only later. So look for it again,
+            // though only where it can be. The issuer of a token can take the payment away, too. Then there is no such
+            // event, and that must not hide the secret from the other side.
+            if let (false, Some(until)) = (self.paid_out, self.until)
+                && self.from <= until
+            {
+                let searched = self.find(source, &escrow, self.from, until)?;
+                if searched < until {
+                    self.from = searched + 1; // these are too many blocks for one look
+                }
+            }
             self.search(source, &escrow, block)?;
             if self.secret.is_none() {
                 *self = Self::default(); // the next look searches everything again
                 return Err(source.error("the events do not fit the state of the escrow"));
             }
             (snapshot.secret, snapshot.paid_out) = (self.secret, self.paid_out);
-            // An empty escrow has usually paid out, so the next look searches again for the event that says so. But the
-            // issuer of a token can take it away, too. That must not hide the secret from the other side.
-            if !self.paid_out && snapshot.balance == 0 {
-                self.searched = 0;
+            if snapshot.balance == 0 {
+                self.until.get_or_insert(block.number);
+            } else {
+                (self.from, self.until) = (block.number + 1, None);
             }
         } else if fixed {
             self.searched = block.number; // nothing has happened until here
@@ -160,32 +182,43 @@ impl Book {
 
     /// Looks for the events with which the escrow has ended, in all blocks that were not searched yet.
     fn search(&mut self, source: &mut Source, escrow: &EvmAddress, block: &Block) -> Result<(), NoAnswer> {
+        let opened = self.opened.map_or(0, |(_, blocks)| blocks.0);
+        let from = opened.max(self.searched + 1);
+        if from > block.number {
+            return Ok(());
+        }
+        self.searched = self.find(source, escrow, from, block.number)?;
+        if self.searched < block.number {
+            let left = block.number - self.searched;
+            return Err(source.error(format!("{left} more blocks to search for the end of the escrow")));
+        }
+        Ok(())
+    }
+
+    /// Reads these events from the block `from` to the block `to`, and gives the last block that was searched.
+    fn find(
+        &mut self,
+        source: &mut Source,
+        escrow: &EvmAddress,
+        from: u64,
+        to: u64,
+    ) -> Result<u64, NoAnswer> {
         let kinds = [
             "Claimed(uint256)",
             "Refunded(uint256)",
             "PaidOut(address,uint256)",
         ]
         .map(abi::event);
-        let opened = self.opened.map_or(0, |(_, blocks)| blocks.0);
-        let from = opened.max(self.searched + 1);
-        if from > block.number {
-            return Ok(());
-        }
         let topics = json!([kinds.map(|kind| abi::hex(&kind))]);
-        let (events, searched) = source.events(escrow, &topics, from, block.number)?;
+        let (events, searched) = source.events(escrow, &topics, from, to)?;
         for event in events {
             match (event.topics.first(), &event.data[..]) {
                 (Some(kind), _) if *kind == kinds[2] => self.paid_out = true,
-                (Some(_), [secret]) => self.secret = Some(*secret),
+                (Some(_), [secret]) => (self.secret, self.from) = (Some(*secret), event.block),
                 _ => return Err(source.error("an event that cannot be read")),
             }
         }
-        self.searched = searched;
-        if searched < block.number {
-            let left = block.number - searched;
-            return Err(source.error(format!("{left} more blocks to search for the end of the escrow")));
-        }
-        Ok(())
+        Ok(searched)
     }
 }
 

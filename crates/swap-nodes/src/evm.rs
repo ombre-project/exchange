@@ -7,6 +7,7 @@
 
 use crate::abi::{self, Data};
 use crate::book::{Book, ETH, amount, balance};
+use crate::errand;
 use crate::ethereum::Ethereum;
 use crate::source::{Block, Read, Source};
 use crate::tx::{Accounts, Transaction};
@@ -73,10 +74,11 @@ impl EvmNodes {
     pub fn new(profile: ChainProfile, sources: &[&str], accounts: Accounts) -> Result<Self, NoAnswer> {
         let all = sources.iter().map(|url| Source::new(url, profile.chain_id));
         let sources = all.collect::<Result<Vec<_>, _>>()?;
-        let mut urls: Vec<&str> = sources.iter().map(Source::url).collect();
-        urls.sort_unstable();
-        urls.dedup();
-        if urls.len() < 2 || urls.len() < sources.len() {
+        // Two paths on the same server are the same source.
+        let mut names: Vec<&str> = sources.iter().map(Source::name).collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.len() < 2 || names.len() < sources.len() {
             return Err(NoAnswer("the EVM chain needs two different sources".into()));
         }
         Ok(Self {
@@ -104,6 +106,11 @@ impl EvmNodes {
     /// The keys of the user's accounts.
     pub fn accounts(&mut self) -> &mut Accounts {
         &mut self.accounts
+    }
+
+    /// The chain of the swaps.
+    pub fn profile(&self) -> &ChainProfile {
+        &self.profile
     }
 
     /// What failed at the last look, even if there was an answer without it. The user should hear about it.
@@ -146,11 +153,10 @@ impl EvmNodes {
         heads: &[Head],
         head: fn(&Head) -> &Block,
         read: impl Fn(&mut Source, &mut Book, &Block) -> Result<T, NoAnswer>,
-        place: &Place<'_>,
+        escrow: EvmAddress,
     ) -> Result<(Block, T), NoAnswer> {
         let mut heads: Vec<(usize, &Block)> = heads.iter().map(|one| (one.source, head(one))).collect();
         heads.sort_by_key(|(_, block)| Reverse(block.number));
-        let escrow = place.escrow.map_or([0; 20], |(escrow, _)| escrow);
         for (_, block) in heads.iter().skip(1) {
             let mut shown = Vec::new();
             for (n, own) in heads.iter().filter(|(_, own)| own.number >= block.number) {
@@ -208,8 +214,9 @@ fn account(source: &mut Source, place: &Place<'_>, block: &Block) -> Result<Acco
     })
 }
 
-impl Evm for EvmNodes {
-    fn look(&mut self, place: &Place<'_>) -> Result<EvmView, NoAnswer> {
+impl EvmNodes {
+    /// The newest blocks of all sources that answer. This begins a new look.
+    fn heads(&mut self) -> Vec<Head> {
         self.problems.clear();
         let mut heads = Vec::new();
         for (source, node) in self.sources.iter_mut().enumerate() {
@@ -222,17 +229,75 @@ impl Evm for EvmNodes {
                 Err(error) => self.problems.push(error.0),
             }
         }
+        heads
+    }
+
+    /// Whether the token lets the escrow pay. Only a seller has to know that, before the claim, and ETH always moves.
+    /// No secret is needed to find out: this tries a payment from the escrow to an address that belongs to nobody. If
+    /// only the seller's own account were frozen, the payment could still go to another one.
+    ///
+    /// Like everything else, it counts only if two sources show that it works. A claim that fails would cost the seller
+    /// the OMB, but without a claim they come back.
+    fn payable(&mut self, heads: &[Head], place: &Place<'_>, state: EscrowState) -> bool {
+        let Some((escrow, terms)) = place.escrow else {
+            return true;
+        };
+        let open = matches!(state, EscrowState::Open | EscrowState::Ready);
+        if !open || place.account != terms.seller || terms.asset == ETH {
+            return true;
+        }
+        let hash = abi::keccak256(&terms.deal_id);
+        let nobody = core::array::from_fn(|i| hash[i + 12]);
+        let payment = Data::new("transfer(address,uint256)")
+            .address(&nobody)
+            .number(terms.amount)
+            .end();
+        let mut works = 0;
+        for head in heads {
+            let source = &mut self.sources[head.source];
+            match source.try_call(&head.latest, &escrow, &terms.asset, &payment) {
+                // Some tokens give back nothing, and some give back 0 instead of an error.
+                Ok(Some(words)) if words.is_empty() || words == [abi::word_of(1)] => works += 1,
+                Ok(_) => {}
+                Err(error) => self.problems.push(error.0),
+            }
+        }
+        works >= 2
+    }
+
+    /// Reads something at the newest block on which two sources agree.
+    pub(crate) fn read_newest(&mut self, what: &[Read]) -> Result<Vec<Vec<Word>>, NoAnswer> {
+        let heads = self.heads();
+        let read = |source: &mut Source, _: &mut Book, block: &Block| source.read(block, what);
+        Ok(self.agree(&heads, |head| &head.latest, read, [0; 20])?.1)
+    }
+
+    pub(crate) fn sources(&mut self) -> &mut [Source] {
+        &mut self.sources
+    }
+
+    pub(crate) fn ethereum(&mut self) -> Result<&mut Ethereum, NoAnswer> {
+        self.ethereum
+            .as_mut()
+            .ok_or(NoAnswer("there is no source for Ethereum".into()))
+    }
+}
+
+impl Evm for EvmNodes {
+    fn look(&mut self, place: &Place<'_>) -> Result<EvmView, NoAnswer> {
+        let heads = self.heads();
         let alive = self.alive(&heads, place.clock);
+        let escrow = place.escrow.map_or([0; 20], |(escrow, _)| escrow);
         // The final block comes first, because what it shows stays in the books. After a restart it can take several
         // looks to find all events, and each one goes on where the last one has stopped.
         let last =
             |source: &mut Source, book: &mut Book, block: &Block| book.at_final_block(source, place, block);
-        let (fixed_block, fixed) = self.agree(&heads, |head| &head.fixed, last, place)?;
+        let (fixed_block, fixed) = self.agree(&heads, |head| &head.fixed, last, escrow)?;
         let newest = |source: &mut Source, book: &mut Book, block: &Block| {
             let snapshot = book.at_new_block(source, place, block)?;
             Ok((snapshot, account(source, place, block)?))
         };
-        let (block, (latest, account)) = self.agree(&heads, |head| &head.latest, newest, place)?;
+        let (block, (latest, account)) = self.agree(&heads, |head| &head.latest, newest, escrow)?;
         // A source that is far behind knows only old blocks, and the others agree with it about those.
         let close = heads
             .iter()
@@ -248,6 +313,7 @@ impl Evm for EvmNodes {
         });
         Ok(EvmView {
             chain_id: self.profile.chain_id,
+            payable: self.payable(&heads, place, latest.state),
             latest,
             fixed,
             alive,
@@ -301,8 +367,8 @@ impl Evm for EvmNodes {
                 0,
                 Data::new("payoutTo(Terms,address)").terms(terms).address(&to),
             ),
-            Call::Deposit(_) | Call::Force(_) => {
-                return Err(NoAnswer("this transaction belongs on Ethereum".into()));
+            Call::Deposit(_) | Call::Force(_) | Call::Errand => {
+                return Err(NoAnswer("this is no transaction of a swap on this chain".into()));
             }
         };
         let tx = Transaction {
@@ -328,22 +394,49 @@ impl Evm for EvmNodes {
     }
 
     fn passage(&mut self, raw: &[u8], deposits: &[Word]) -> Result<Option<Passage>, NoAnswer> {
-        self.ethereum
-            .as_mut()
-            .ok_or(no_ethereum())?
-            .passage(raw, deposits)
+        self.ethereum()?.passage(raw, deposits)
     }
 
     fn sign_on_ethereum(&mut self, order: &EthereumOrder<'_>) -> Result<Signed, NoAnswer> {
-        let ethereum = self.ethereum.as_ref().ok_or(no_ethereum())?;
-        ethereum.sign(order, &self.accounts)
+        let tx = self.ethereum()?.transaction(order);
+        let payer = self.ethereum()?.payer();
+        self.accounts.sign(&payer, &tx)
     }
 
     fn send_to_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
-        self.ethereum.as_mut().ok_or(no_ethereum())?.send(raw)
+        self.ethereum()?.send(raw)
     }
-}
 
-fn no_ethereum() -> NoAnswer {
-    NoAnswer("there is no source for Ethereum".into())
+    fn account(&mut self, account: &EvmAddress, on_ethereum: bool) -> Result<AccountView, NoAnswer> {
+        if on_ethereum {
+            return self.ethereum()?.account(account);
+        }
+        let heads = self.heads();
+        let nonce =
+            |source: &mut Source, _: &mut Book, block: &Block| source.read(block, &[Read::Nonce(*account)]);
+        let (_, before) = self.agree(&heads, |head| &head.fixed, nonce, [0; 20])?;
+        let everything = |source: &mut Source, _: &mut Book, block: &Block| {
+            source.read(block, &[Read::Nonce(*account), Read::Eth(*account)])
+        };
+        let (block, now) = self.agree(&heads, |head| &head.latest, everything, [0; 20])?;
+        Ok(AccountView {
+            nonce: amount(now[0].first()).try_into().unwrap_or(u64::MAX),
+            final_nonce: amount(before[0].first()).try_into().unwrap_or(0),
+            eth: amount(now[1].first()),
+            gas_price: block.gas_price,
+        })
+    }
+
+    fn errand_gas(&mut self, errand: &Errand) -> Result<u64, NoAnswer> {
+        errand::gas(self, errand)
+    }
+
+    fn sign_errand(&mut self, order: &ErrandOrder<'_>) -> Result<Signed, NoAnswer> {
+        let tx = errand::transaction(self, order)?;
+        self.accounts.sign(&order.errand.account, &tx)
+    }
+
+    fn errand_worked(&mut self, errand: &Errand, transactions: &[Word]) -> Result<bool, NoAnswer> {
+        errand::worked(self, errand, transactions)
+    }
 }

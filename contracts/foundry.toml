@@ -20,7 +20,10 @@ cbor_metadata = false
 # The tests start at this time and have as much gas as they need.
 block_timestamp = 1800000000
 gas_limit = "18446744073709551615"
-fs_permissions = [{ access = "read", path = "../tests/vectors.txt" }]
+fs_permissions = [
+    { access = "read", path = "../tests/vectors.txt" },
+    { access = "read", path = "deploy" },
+]
 
 # A fixed seed: every run does the same.
 [fuzz]

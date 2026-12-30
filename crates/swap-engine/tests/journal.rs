@@ -86,6 +86,39 @@ fn a_copy_of_the_open_file_is_complete() {
     assert_eq!(escrow(&copied), escrow(seller.engine.as_ref().unwrap()));
 }
 
+#[test]
+fn a_journal_can_be_made_again_from_its_entries() {
+    let folder = folder("restore");
+    let world = World::new();
+    let mut seller = Program::new(&world, Role::Seller);
+    let mut buyer = Program::new(&world, Role::Buyer);
+    let [id, _] = talk(&mut seller, &mut buyer, Role::Buyer, trade(ETH));
+    let engine = seller.engine.as_ref().unwrap();
+    let entries = engine.journal().entries(0).unwrap();
+    assert!(entries.len() > 1);
+    assert_eq!(engine.journal().entries(1).unwrap(), entries[1..]);
+    assert!(engine.journal().entries(entries.len()).unwrap().is_empty());
+
+    let path = folder.join("journal");
+    let copy = Journal::restore(&path, &entries).unwrap();
+    assert_eq!(copy.entries(0).unwrap(), entries);
+    assert_eq!(copy.last_time(), engine.journal().last_time());
+    assert_eq!(copy.last_time(), Ok(Some(START)));
+    drop(copy);
+    let escrow = |engine: &Engine| engine.swap(id).unwrap().escrow();
+    assert_eq!(escrow(&open(&path).unwrap()), escrow(engine));
+
+    // Nothing is added to another journal, and nothing is made of entries that cannot be read.
+    let error = Journal::restore(&path, &entries).err().unwrap().to_string();
+    assert!(error.contains("there is a journal already"), "{error}");
+    let other = folder.join("other");
+    let short = vec![entries[0][..entries[0].len() - 1].to_vec()];
+    let error = Journal::restore(&other, &short).err().unwrap().to_string();
+    assert!(error.contains("cannot be read"), "{error}");
+    let empty = Journal::restore(&other, &[]).unwrap();
+    assert_eq!((empty.last_time(), empty.entries(0)), (Ok(None), Ok(vec![])));
+}
+
 #[cfg(unix)]
 #[test]
 fn only_the_user_can_read_the_journal() {

@@ -7,10 +7,11 @@
 
 use crate::chain::{Call, Payment};
 use crate::codec::{BadBytes, Reader, Writer};
+use crate::errand::ErrandRecord;
 use crate::profile::Times;
 use swap_keys::*;
 
-/// The number of a swap in the journal.
+/// The number of a swap or of an errand in the journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SwapId(pub u32);
 
@@ -26,6 +27,9 @@ pub enum Outcome {
     /// The seller took the payment, and the agreed OMB never came. This can only happen to a buyer whose program did
     /// not run before T1.
     Lost,
+    /// This side has claimed or refunded, but the payment never left the escrow, because the issuer of the token has
+    /// frozen it or taken it away. The user has given up.
+    Unpaid,
 }
 
 /// What one side knows when it makes its secrets. Everything else follows from this and the other side's keys.
@@ -76,6 +80,12 @@ pub(crate) enum Entry {
     Recipient(EvmAddress),
     /// Nothing is left to do.
     Finished(Outcome),
+    /// The user takes up a swap again that was given up.
+    Resumed,
+    /// The user wants to do something apart from the swaps.
+    Errand(Box<ErrandRecord>),
+    /// The transaction of an errand is in a final block, or the user has cancelled it before there was one.
+    ErrandDone { worked: bool },
 }
 
 /// A transaction that this side has signed.
@@ -181,6 +191,12 @@ impl Record {
         &self.signed
     }
 
+    /// Where the user wants the payment to go, if it cannot go to this side's account. An earlier try can still have
+    /// brought it there.
+    pub fn recipient(&self) -> Option<EvmAddress> {
+        self.recipient
+    }
+
     /// How the swap ended, or `None` if it is still going on.
     pub fn outcome(&self) -> Option<Outcome> {
         self.outcome
@@ -209,9 +225,11 @@ impl Record {
     pub(crate) fn apply(&mut self, time: u64, entry: Entry) -> Result<(), WrongEntry> {
         let seller = self.start.role == Role::Seller;
         let refuse = |refused: bool, why| if refused { Err(WrongEntry(why)) } else { Ok(()) };
-        refuse(self.outcome.is_some(), "the swap is over")?;
+        let given_up = self.outcome == Some(Outcome::Unpaid) && matches!(entry, Entry::Resumed);
+        refuse(self.outcome.is_some() && !given_up, "the swap is over")?;
         match entry {
             Entry::Start(_) => refuse(true, "the swap has begun already")?,
+            Entry::Errand(_) | Entry::ErrandDone { .. } => refuse(true, "an errand is no part of a swap")?,
             Entry::Agreed { public, view } => {
                 refuse(self.agreed.is_some(), "the keys are agreed already")?;
                 self.agreed = Some(self.agree(&public, &view)?);
@@ -245,6 +263,7 @@ impl Record {
                         "`ready` after a refund",
                     ),
                     Call::Approve(_) | Call::Open | Call::Refund => (!seller, "a call of the other side"),
+                    Call::Errand => (false, "an errand is no part of a swap"),
                 };
                 refuse(!own, why)?;
                 refuse(self.collected.is_some(), "a call after the OMB were collected")?;
@@ -313,7 +332,16 @@ impl Record {
                     at_stake && outcome == Outcome::NothingPaid,
                     "the OMB payment may still arrive",
                 )?;
+                let decided = self.has_signed(Call::Claim) || self.has_signed(Call::Refund);
+                refuse(
+                    !decided && outcome == Outcome::Unpaid,
+                    "a payment that this side has not taken",
+                )?;
                 self.outcome = Some(outcome);
+            }
+            Entry::Resumed => {
+                refuse(self.outcome.is_none(), "the swap is still going on")?;
+                self.outcome = None;
             }
         }
         Ok(())
@@ -347,11 +375,12 @@ const NETWORKS: [Network; 4] = [
     Network::Stagenet,
     Network::Regtest,
 ];
-const OUTCOMES: [Outcome; 4] = [
+const OUTCOMES: [Outcome; 5] = [
     Outcome::Swapped,
     Outcome::Returned,
     Outcome::NothingPaid,
     Outcome::Lost,
+    Outcome::Unpaid,
 ];
 
 impl Entry {
@@ -382,6 +411,7 @@ impl Entry {
                     Call::PayoutTo(to) => new().u8(7).bytes(to),
                     Call::Deposit(of) => new().u8(8).bytes(of),
                     Call::Force(of) => new().u8(9).bytes(of),
+                    Call::Errand => new().u8(10),
                 };
                 let content = call.u64(*nonce).u128(*max_fee).bytes(hash).long(raw);
                 ("signed", content.end())
@@ -397,6 +427,9 @@ impl Entry {
                 let code = OUTCOMES.iter().take_while(|other| *other != outcome).count();
                 ("finished", new().u32(code as u32).end())
             }
+            Self::Resumed => ("resumed", Vec::new()),
+            Self::Errand(errand) => errand.encode(),
+            Self::ErrandDone { worked } => ("errand done", new().u8((*worked).into()).end()),
         }
     }
 
@@ -420,6 +453,7 @@ impl Entry {
                     7 => Call::PayoutTo(r.bytes()?),
                     8 => Call::Deposit(r.bytes()?),
                     9 => Call::Force(r.bytes()?),
+                    10 => Call::Errand,
                     _ => return Err(BadBytes),
                 };
                 let (nonce, max_fee, hash) = (r.u64()?, r.u128()?, r.bytes()?);
@@ -442,6 +476,15 @@ impl Entry {
             "collected" => Self::Collected { txid: r.bytes()? },
             "recipient" => Self::Recipient(r.bytes()?),
             "finished" => Self::Finished(*OUTCOMES.get(r.u32()? as usize).ok_or(BadBytes)?),
+            "resumed" => Self::Resumed,
+            "errand" => Self::Errand(Box::new(ErrandRecord::decode(&mut r)?)),
+            "errand done" => Self::ErrandDone {
+                worked: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(BadBytes),
+                },
+            },
             _ => return Err(BadBytes),
         };
         r.end()?;

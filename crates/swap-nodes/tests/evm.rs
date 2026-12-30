@@ -234,6 +234,7 @@ const NOTHING: Snapshot = Snapshot {
     opening: None,
     secret: None,
     paid_out: false,
+    factory: true,
 };
 
 #[test]
@@ -421,15 +422,7 @@ fn the_secret_shows_even_if_the_issuer_takes_the_payment_away() {
     bench.act(Role::Buyer, Call::Open);
     let open = bench.open(bench.time);
     bench.act(Role::Buyer, Call::Ready);
-    // The balances are in the first mapping of the contract.
-    let place = format!("{}{}", word(&bench.escrow()), word(&[0]));
-    let place = hex(&message::message_hash(&from_hex(&json!(format!("0x{place}")))));
-    let nothing = format!("0x{}", word(&[0]));
-    bench
-        .chain
-        .rpc
-        .call("anvil_setStorageAt", json!([hex(&bench.token), place, nothing]));
-    assert_eq!(bench.chain.tokens(bench.token, bench.escrow()), 0);
+    bench.chain.take_away(bench.token, bench.escrow());
     bench.act(Role::Seller, Call::Claim);
     let claimed = Snapshot {
         state: EscrowState::Claimed,
@@ -451,6 +444,274 @@ fn the_secret_shows_even_if_the_issuer_takes_the_payment_away() {
     };
     bench.finalize();
     bench.expect(&paid, &paid);
+}
+
+#[test]
+#[ignore = "needs anvil and the compiled contracts"]
+fn a_seller_learns_whether_the_escrow_can_pay() {
+    let mut bench = Bench::new("payable", true);
+    let (buyer, seller) = (Role::Buyer, Role::Seller);
+    assert!(bench.look(seller).payable, "there is no escrow yet");
+    bench.act(buyer, Call::Approve(AMOUNT));
+    bench.act(buyer, Call::Open);
+    let send = |bench: &mut Bench, signature: &str, arguments: &[String]| {
+        bench.chain.send(bench.token, signature, arguments);
+        bench.time = bench.chain.time();
+    };
+    let (escrow, own) = (word(&bench.escrow()), word(&bench.terms.seller));
+    for _ in 0..2 {
+        assert!(bench.look(seller).payable);
+        for (signature, what) in [
+            ("pause(bool)", vec![]),
+            ("freeze(address,bool)", vec![escrow.clone()]),
+        ] {
+            let with = |on: u8| [what.clone(), vec![word(&[on])]].concat();
+            send(&mut bench, signature, &with(1));
+            assert!(!bench.look(seller).payable, "{signature}");
+            // The buyer does not need to know that, so nobody asks for it.
+            assert!(bench.look(buyer).payable, "{signature}");
+            send(&mut bench, signature, &with(0));
+            assert!(bench.look(seller).payable, "{signature}");
+        }
+        // If only the seller's own account is frozen, the payment can still go to another one.
+        send(&mut bench, "freeze(address,bool)", &[own.clone(), word(&[1])]);
+        assert!(bench.look(seller).payable);
+        send(&mut bench, "freeze(address,bool)", &[own.clone(), word(&[0])]);
+        if bench.look(seller).latest.state == EscrowState::Open {
+            bench.act(buyer, Call::Ready);
+        }
+    }
+
+    // Two sources must show that it works. The third one may say something else, or give no answer to this.
+    let refuses = |relay: &Relay, message: &'static str| {
+        relay.change(move |method, parameters, answer| {
+            if method == "eth_call" && parameters[0]["from"].is_string() {
+                *answer = json!({"id": 0, "error": {"code": -32000, "message": message}});
+            }
+            true
+        });
+    };
+    let (mut two, mut three) = (bench.restarted(1), bench.restarted(2));
+    let mut payable = |bench: &mut Bench| {
+        let [two, three] = [&mut two, &mut three].map(|nodes| {
+            let view = bench.look_with(nodes, seller).unwrap();
+            (view.payable, nodes.problems().join(" "))
+        });
+        assert_eq!(two.1.is_empty(), three.1.is_empty());
+        (two.0, three.0, two.1)
+    };
+    assert_eq!(payable(&mut bench), (true, true, String::new()));
+    refuses(&bench.relays[0], "execution reverted");
+    assert_eq!(payable(&mut bench), (false, true, String::new()));
+    refuses(&bench.relays[0], "too busy");
+    let (with_two, with_three, problems) = payable(&mut bench);
+    assert!(!with_two && with_three && problems.contains("too busy"));
+    refuses(&bench.relays[0], "VM Exception: revert");
+    refuses(&bench.relays[1], "too busy");
+    assert!(!bench.look_with(&mut bench.restarted(2), seller).unwrap().payable);
+    for relay in &bench.relays {
+        relay.honest();
+    }
+
+    // Nothing is left that the escrow could pay.
+    bench.chain.take_away(bench.token, bench.escrow());
+    assert!(!bench.look(seller).payable);
+    // After the claim, this question is over.
+    bench.act(seller, Call::Claim);
+    assert!(bench.look(seller).payable);
+}
+
+#[test]
+#[ignore = "needs anvil and the compiled contracts"]
+fn some_tokens_say_nothing_and_some_say_no() {
+    // USDT gives back nothing, and other tokens give back 0 when others would refuse.
+    let chain = Anvil::start(ARBITRUM_ONE, &folder("say"));
+    let (profile, _) = deploy(&chain);
+    let relay = Relay::new(chain.rpc.clone());
+    let (_, [buyer, seller]) = accounts();
+    let [silent, polite] = ["Usdt", "PoliteToken"].map(|name| {
+        let file = format!("Tokens.sol/{name}.json");
+        chain.deploy(&file, "")
+    });
+    chain.mine_many(20, START + 100, 1);
+    for (token, frozen) in [(silent, false), (polite, false), (silent, true), (polite, true)] {
+        let mut terms = EscrowTerms {
+            buyer,
+            seller,
+            asset: token,
+            amount: AMOUNT,
+            buyer_key: [1; 32],
+            seller_key: [2; 32],
+            t1: 10,
+            t2: 20,
+            deal_id: [3; 32],
+        };
+        terms.deal_id[0] = frozen.into();
+        let escrow = terms.escrow(&profile.factory.unwrap());
+        chain.give_eth(buyer, ONE_ETH);
+        chain.send(
+            token,
+            "mint(address,uint256)",
+            &[word(&buyer), word(&AMOUNT.to_be_bytes())],
+        );
+        let sources = [&*chain.rpc.url, &relay.url];
+        let mut nodes = EvmNodes::new(profile, &sources, accounts().0).unwrap();
+        let place = Place {
+            clock: chain.time(),
+            account: seller,
+            asset: token,
+            factory: profile.factory.unwrap(),
+            escrow: Some((escrow, &terms)),
+        };
+        for call in [Call::Approve(AMOUNT), Call::Open] {
+            let nonce = nodes
+                .look(&Place {
+                    account: buyer,
+                    ..place
+                })
+                .unwrap()
+                .nonce;
+            let order = Order {
+                call,
+                chain_id: ARBITRUM_ONE,
+                account: buyer,
+                nonce,
+                factory: place.factory,
+                escrow,
+                terms: &terms,
+                open_between: (0, u64::MAX),
+                secret: None,
+                gas_limit: 2_000_000,
+                max_fee: FEE,
+            };
+            let signed = nodes.sign(&order).unwrap();
+            nodes.send(&signed.raw).unwrap();
+            chain.mine(chain.time() + 1);
+        }
+        chain.send(token, "pause(bool)", &[word(&[frozen.into()])]);
+        let view = nodes
+            .look(&Place {
+                clock: chain.time(),
+                ..place
+            })
+            .unwrap();
+        assert_eq!(
+            (view.latest.state, view.latest.balance),
+            (EscrowState::Open, AMOUNT)
+        );
+        assert_eq!(view.payable, !frozen);
+    }
+}
+
+#[test]
+#[ignore = "needs anvil and the compiled contracts"]
+fn a_factory_that_is_not_there_is_noticed() {
+    let mut bench = Bench::new("factory", false);
+    let mut nodes = bench.restarted(1);
+    let look = |nodes: &mut EvmNodes, bench: &Bench, factory| {
+        let place = Place {
+            clock: bench.time,
+            account: bench.terms.buyer,
+            asset: ETH,
+            factory,
+            escrow: None,
+        };
+        let view = nodes.look(&place).ok()?;
+        Some((view.latest.factory, view.fixed.factory))
+    };
+    assert_eq!(look(&mut nodes, &bench, bench.factory()), Some((true, true)));
+    // Nothing is there, or something that is no factory.
+    for other in [[0x99; 20], bench.escrow()] {
+        assert_eq!(look(&mut nodes, &bench, other), Some((false, false)));
+    }
+    assert_eq!(look(&mut nodes, &bench, bench.token), None);
+    // The same code at another address still makes copies of the first one's escrow.
+    let (copy, code) = ([0x77; 20], json!([hex(&bench.factory()), "latest"]));
+    let code = bench.chain.rpc.call("eth_getCode", code);
+    bench.chain.rpc.call("anvil_setCode", json!([hex(&copy), code]));
+    assert_eq!(look(&mut nodes, &bench, copy), Some((false, false)));
+    // It counts only when nobody can undo it any more.
+    let new = bench.chain.deploy("EscrowFactory.sol/EscrowFactory.json", "");
+    bench.time = bench.chain.time();
+    assert_eq!(look(&mut nodes, &bench, new), Some((true, false)));
+    bench.finalize();
+    assert_eq!(look(&mut nodes, &bench, new), Some((true, true)));
+}
+
+#[test]
+#[ignore = "needs anvil and the compiled contracts"]
+fn the_secret_is_found_in_the_first_block_that_can_show_it() {
+    // This looks after every single block. So the one with the claim is once the only new one, and later the only one
+    // that has just become final.
+    let mut bench = Bench::new("single", false);
+    bench.act(Role::Buyer, Call::Open);
+    bench.act(Role::Buyer, Call::Ready);
+    bench.finalize();
+    let mut nodes = bench.restarted(1);
+    bench.look_with(&mut nodes, Role::Buyer).unwrap();
+    bench.act(Role::Seller, Call::Claim);
+    for number in 0..18 {
+        let view = bench.look_with(&mut nodes, Role::Buyer).unwrap();
+        let secrets = [view.latest.secret, view.fixed.secret].map(|secret| secret.is_some());
+        assert_eq!(secrets, [true, number >= 16], "{number}");
+        bench.time += 1;
+        bench.chain.mine(bench.time);
+    }
+}
+
+#[test]
+#[ignore = "needs anvil and the compiled contracts"]
+fn an_empty_escrow_is_not_searched_from_the_beginning_again_and_again() {
+    // The issuer takes the payment away, so no event will ever say that it went out. For days, the program looks for it
+    // where it could be, and reads every other block only once. That can happen before the claim, or in the third
+    // round.
+    for round_of_loss in [None, Some(2)] {
+        let mut bench = Bench::new(&format!("empty-{}", round_of_loss.is_some()), true);
+        bench.act(Role::Buyer, Call::Approve(AMOUNT));
+        bench.act(Role::Buyer, Call::Open);
+        bench.act(Role::Buyer, Call::Ready);
+        bench.chain.mine_many(3000, bench.time + 1, 1);
+        if round_of_loss.is_none() {
+            bench.chain.take_away(bench.token, bench.escrow());
+        } else {
+            let freeze = [word(&bench.escrow()), word(&[1])];
+            bench.chain.send(bench.token, "freeze(address,bool)", &freeze);
+        }
+        bench.time = bench.chain.time();
+        bench.act(Role::Seller, Call::Claim);
+        bench.finalize();
+        let searched = Arc::new(AtomicUsize::new(0));
+        let count = searched.clone();
+        bench.relays[0].allow(move |method, parameters| {
+            if method == "eth_getLogs" {
+                let [from, to] = ["fromBlock", "toBlock"].map(|name| quantity(&parameters[0][name]));
+                count.fetch_add((to + 1 - from) as usize, Ordering::SeqCst);
+            }
+            true
+        });
+        let mut nodes = bench.restarted(1);
+        for round in 0..5 {
+            if round_of_loss == Some(round) {
+                bench.chain.take_away(bench.token, bench.escrow());
+            }
+            let empty = round_of_loss.is_none_or(|lost| lost <= round);
+            for _ in 0..3 {
+                let view = bench.look_with(&mut nodes, Role::Seller).unwrap();
+                assert_eq!((view.latest.paid_out, view.fixed.paid_out), (false, false));
+                assert_eq!(view.latest.balance == 0, empty);
+            }
+            // An event can come late. So each look reads the 5000 blocks again in which the payment got lost.
+            let most = if empty && round_of_loss.is_some() {
+                25_500
+            } else {
+                5_500
+            };
+            let blocks = searched.swap(0, Ordering::SeqCst);
+            assert!((1..most).contains(&blocks), "{blocks} blocks in round {round}");
+            bench.chain.mine_many(5000, bench.time + 1, 1);
+            bench.time += 5000;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------ Sources that fail or tell lies

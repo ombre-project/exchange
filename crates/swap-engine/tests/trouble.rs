@@ -541,8 +541,16 @@ fn blocks_are_undone_at_any_time() {
 fn a_paused_token_is_paid_out_later() {
     let mut pair = Pair::new(TOKEN);
     pair.run(0, 80 * HOUR, |age, pair| {
-        let paused = (40 * MINUTE..70 * HOUR).contains(&age);
-        pair.world.borrow_mut().evm.paused = paused;
+        {
+            // The claim is on its way when the issuer pauses the token.
+            let evm = &mut pair.world.borrow_mut().evm;
+            let claimed = evm.txs.iter().any(|tx| tx.call == Call::Claim);
+            evm.paused = claimed && age < 70 * HOUR;
+            evm.ignored.clear();
+            if !claimed {
+                evm.ignored.insert(SELLER);
+            }
+        }
         if age == 60 * HOUR {
             // The claim is final, and the OMB have been collected. Only the payment is missing.
             assert_eq!(pair.outcomes(), [Some(Outcome::Swapped), None]);
@@ -992,7 +1000,9 @@ impl Shop {
                 .collect();
             for (id, account) in swaps {
                 self.seller.node.account = account;
-                while self.seller.with(|e, c| e.step(id, c)).unwrap() == Step::Moved {}
+                while self.seller.with(|e, c| e.step(id, c)).unwrap() == Step::Moved {
+                    self.seller.copy();
+                }
             }
             each(age, &mut self.world.borrow_mut());
         }
@@ -1033,10 +1043,23 @@ impl Evm for Liar<'_> {
     fn send_to_ethereum(&mut self, raw: &[u8]) -> Result<(), NoAnswer> {
         self.0.send_to_ethereum(raw)
     }
+    fn account(&mut self, account: &EvmAddress, on_ethereum: bool) -> Result<AccountView, NoAnswer> {
+        self.0.account(account, on_ethereum)
+    }
+    fn errand_gas(&mut self, errand: &Errand) -> Result<u64, NoAnswer> {
+        self.0.errand_gas(errand)
+    }
+    fn sign_errand(&mut self, order: &ErrandOrder<'_>) -> Result<Signed, NoAnswer> {
+        self.0.sign_errand(order)
+    }
+    fn errand_worked(&mut self, errand: &Errand, transactions: &[Word]) -> Result<bool, NoAnswer> {
+        self.0.errand_worked(errand, transactions)
+    }
 }
 
 /// One step of a program whose node lies.
 fn step_with_lie(program: &mut Program, id: SwapId, lie: &dyn Fn(&mut EvmView)) -> Result<Step, EngineError> {
+    program.copy();
     let (mut evm, mut ombre, clock) = (
         Liar(program.node.clone(), lie),
         program.node.clone(),

@@ -2,10 +2,11 @@
 //! Brings swaps to their end, one small step after the other.
 
 use crate::chain::{
-    Call, Chains, EscrowState, EthereumOrder, EthereumView, EvmView, NoAnswer, Order, Place, Sending, Signed,
-    Snapshot, Watch,
+    Call, Chains, ErrandOrder, EscrowState, EthereumOrder, EthereumView, EvmView, NoAnswer, Order, Place,
+    Sending, Signed, Snapshot, Watch,
 };
 use crate::decide::{self, Arrival, Deadlines, Next, OmbView, View, Waiting, turn};
+use crate::errand::{Errand, ErrandRecord, Task};
 use crate::journal::{Journal, JournalError, Line};
 use crate::profile::{ChainProfile, ETH, Limits};
 use crate::record::{Agreed, Entry, Outcome, Record, SignedCall, Start, SwapId, WrongEntry};
@@ -27,8 +28,16 @@ pub enum EngineError {
     UnknownSwap,
     /// Things do not fit together: a node tells something wrong, or a program has a mistake. Nothing was done.
     Contradiction(&'static str),
-    /// It is too late to cancel this swap, because this side may have paid.
+    /// It is too late to cancel this, because this side may have paid.
     TooLate,
+    /// This swap cannot be given up, because it can still go on by itself.
+    StillGoing,
+    /// Only a swap that was given up can be taken up again.
+    NotGivenUp,
+    /// Something else uses the account.
+    AccountInUse,
+    /// A node gave no answer, or said why this cannot work.
+    NoAnswer(NoAnswer),
 }
 
 impl fmt::Display for EngineError {
@@ -37,7 +46,13 @@ impl fmt::Display for EngineError {
             Self::Journal(error) => error.fmt(f),
             Self::UnknownSwap => f.write_str("there is no such swap"),
             Self::Contradiction(what) => write!(f, "this does not fit together: {what}"),
-            Self::TooLate => f.write_str("it is too late to cancel this swap"),
+            Self::TooLate => f.write_str("it is too late to cancel this"),
+            Self::StillGoing => f.write_str("this swap can still go on by itself"),
+            Self::NotGivenUp => f.write_str("only a swap that was given up can be taken up again"),
+            Self::AccountInUse => {
+                f.write_str("a swap or something else that is not finished uses this account")
+            }
+            Self::NoAnswer(error) => error.fmt(f),
         }
     }
 }
@@ -67,6 +82,11 @@ pub enum Step {
     NoAnswer(NoAnswer),
     /// The swap is over.
     Finished(Outcome),
+    /// The errand is over.
+    ErrandDone {
+        /// Whether it did what it should.
+        worked: bool,
+    },
 }
 
 /// All swaps of one user on one EVM chain.
@@ -75,6 +95,7 @@ pub struct Engine {
     pub(crate) profile: ChainProfile,
     pub(crate) limits: Limits,
     swaps: BTreeMap<SwapId, Record>,
+    errands: BTreeMap<SwapId, ErrandRecord>,
     /// The journal has failed, so it is not certain what is on the disk.
     broken: Option<JournalError>,
 }
@@ -87,7 +108,7 @@ impl Engine {
         limits: Limits,
         clock: u64,
     ) -> Result<Self, EngineError> {
-        let mut swaps = BTreeMap::new();
+        let (mut swaps, mut errands) = (BTreeMap::<_, Record>::new(), BTreeMap::<_, ErrandRecord>::new());
         for Line {
             swap,
             time,
@@ -97,20 +118,21 @@ impl Engine {
         {
             let entry = Entry::decode(&kind, &content)
                 .map_err(|_| EngineError::Contradiction("the journal has a line that cannot be read"))?;
-            match (entry, swaps.get_mut(&swap)) {
-                (Entry::Start(start), None) => drop(swaps.insert(swap, Record::new(*start)?)),
-                (entry, Some(record)) => record.apply(time, entry)?,
-                (_, None) => {
+            match (entry, swaps.get_mut(&swap), errands.get_mut(&swap)) {
+                (Entry::Start(start), None, None) => drop(swaps.insert(swap, Record::new(*start)?)),
+                (Entry::Errand(errand), None, None) => drop(errands.insert(swap, *errand)),
+                (entry, Some(record), _) => record.apply(time, entry)?,
+                (entry, None, Some(errand)) => errand.apply(time, entry)?,
+                (_, None, None) => {
                     return Err(EngineError::Contradiction(
                         "the journal has a swap without a beginning",
                     ));
                 }
             }
         }
-        if swaps
-            .values()
-            .any(|record| record.start.deal.chain_id != profile.chain_id)
-        {
+        let mut chains = swaps.values().map(|record| record.start.deal.chain_id);
+        let mut others = errands.values().map(|errand| errand.chain_id);
+        if chains.any(|chain| chain != profile.chain_id) || others.any(|chain| chain != profile.chain_id) {
             return Err(EngineError::Contradiction("the journal belongs to another chain"));
         }
         let mut engine = Self {
@@ -118,6 +140,7 @@ impl Engine {
             profile,
             limits,
             swaps,
+            errands,
             broken: None,
         };
         for id in engine.unfinished() {
@@ -137,18 +160,36 @@ impl Engine {
         self.journal
     }
 
-    /// The swaps that are still going on.
+    /// The journal, for example to copy its new entries. Nothing that a call has saved is done within the same call. So
+    /// whoever copies them after every call, and before a message goes out, has a copy that is never behind.
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    /// The numbers of all swaps and errands, from the oldest to the newest.
+    pub fn all(&self) -> Vec<SwapId> {
+        let mut all: Vec<SwapId> = self.swaps.keys().chain(self.errands.keys()).copied().collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// The swaps and errands that are still going on.
     pub fn unfinished(&self) -> Vec<SwapId> {
-        self.swaps
-            .iter()
-            .filter(|(_, record)| record.outcome.is_none())
-            .map(|(id, _)| *id)
-            .collect()
+        let going_on = |id: &SwapId| {
+            self.swaps.get(id).is_some_and(|record| record.outcome.is_none())
+                || self.errands.get(id).is_some_and(|errand| errand.worked.is_none())
+        };
+        self.all().into_iter().filter(going_on).collect()
     }
 
     /// Everything that is known about one swap.
     pub fn swap(&self, id: SwapId) -> Option<&Record> {
         self.swaps.get(&id)
+    }
+
+    /// Everything that is known about one errand.
+    pub fn errand(&self, id: SwapId) -> Option<&ErrandRecord> {
+        self.errands.get(&id)
     }
 
     /// The moments that matter in a swap, once its escrow is open.
@@ -165,10 +206,18 @@ impl Engine {
         self.swaps.values().filter(|record| record.outcome.is_none())
     }
 
-    /// Looks at the chains and does one thing for this swap. Call it again at once after [`Step::Moved`], and after a
-    /// short time otherwise.
+    fn open_errands(&self) -> impl Iterator<Item = &Errand> {
+        let open = self.errands.values().filter(|errand| errand.worked.is_none());
+        open.map(|errand| &errand.errand)
+    }
+
+    /// Looks at the chains and does one thing for this swap or errand. Call it again at once after [`Step::Moved`], and
+    /// after a short time otherwise.
     pub fn step(&mut self, id: SwapId, chains: &mut Chains<'_>) -> Result<Step, EngineError> {
         self.check()?;
+        if self.errands.contains_key(&id) {
+            return self.step_errand(id, chains);
+        }
         let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
         if let Some(outcome) = record.outcome {
             return Ok(Step::Finished(outcome));
@@ -223,9 +272,15 @@ impl Engine {
     }
 
     /// Ends a swap for which this side has paid nothing. The other side loses nothing either: a buyer who has opened
-    /// the escrow gets the payment back.
+    /// the escrow gets the payment back. An errand can end in the same way, as long as nothing is signed for it.
     pub fn cancel(&mut self, id: SwapId, clock: u64) -> Result<(), EngineError> {
         self.check()?;
+        if let Some(errand) = self.errands.get(&id) {
+            if errand.worked.is_some() || !errand.signed.is_empty() {
+                return Err(EngineError::TooLate);
+            }
+            return self.save(id, clock, Entry::ErrandDone { worked: false });
+        }
         let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
         if record.outcome.is_some() || record.has_signed(Call::Open) || record.payment_out {
             return Err(EngineError::TooLate);
@@ -240,10 +295,73 @@ impl Engine {
         self.save(id, clock, Entry::Recipient(to))
     }
 
-    /// Whether an unfinished swap uses this account. When it is over, the next swap can use the account, and the ETH
-    /// that is left for fees there.
+    /// Ends a swap in which this side has taken the payment, but the payment never leaves the escrow: the issuer of the
+    /// token has frozen it for good, or taken it away. That frees the account.
+    pub fn give_up(&mut self, id: SwapId, chains: &mut Chains<'_>) -> Result<(), EngineError> {
+        self.check()?;
+        let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
+        let taking = record.has_signed(Call::Claim) || record.has_signed(Call::Refund);
+        if record.outcome.is_some() || !taking {
+            return Err(EngineError::StillGoing);
+        }
+        let evm = self.look(record, chains)?.evm;
+        let unknown = NoAnswer("the state of the escrow is unknown".into());
+        let evm = evm.ok_or(EngineError::NoAnswer(unknown))?;
+        if !decide::is_unpaid(record.role(), &evm) {
+            return Err(EngineError::StillGoing);
+        }
+        self.save(id, chains.clock, Entry::Finished(Outcome::Unpaid))
+    }
+
+    /// Takes a swap up again that was given up, for example because the issuer lets the token move again.
+    pub fn resume(&mut self, id: SwapId, clock: u64) -> Result<(), EngineError> {
+        self.check()?;
+        let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
+        if record.outcome != Some(Outcome::Unpaid) {
+            return Err(EngineError::NotGivenUp);
+        }
+        if self.uses(&record.account()) {
+            return Err(EngineError::AccountInUse);
+        }
+        self.save(id, clock, Entry::Resumed)
+    }
+
+    /// Begins something that the user wants to do with an account apart from the swaps. [`Engine::step`] does it.
+    pub fn begin_errand(&mut self, errand: Errand, chains: &mut Chains<'_>) -> Result<SwapId, EngineError> {
+        self.check()?;
+        // All swaps pay with the same account on Ethereum.
+        let in_use = if errand.on_ethereum {
+            self.records().next().is_some() || self.errand_on_ethereum()
+        } else {
+            self.uses(&errand.account)
+        };
+        if in_use {
+            return Err(EngineError::AccountInUse);
+        }
+        let gas_limit = chains.evm.errand_gas(&errand).map_err(EngineError::NoAnswer)?;
+        let record = ErrandRecord::new(errand, self.profile.chain_id, gas_limit);
+        let id = self.next_id();
+        self.write(&[line(id, chains.clock, record.encode())])?;
+        self.errands.insert(id, record);
+        Ok(id)
+    }
+
+    /// Whether an unfinished swap or errand uses this account. When it is over, the next swap can use the account, and
+    /// the ETH that is left for fees there.
     pub fn uses(&self, account: &EvmAddress) -> bool {
+        let mut errands = self.open_errands();
         self.records().any(|record| record.account() == *account)
+            || errands.any(|errand| !errand.on_ethereum && errand.account == *account)
+    }
+
+    /// Whether an errand uses the account on Ethereum. All swaps need it.
+    pub(crate) fn errand_on_ethereum(&self) -> bool {
+        self.open_errands().any(|errand| errand.on_ethereum)
+    }
+
+    fn next_id(&self) -> SwapId {
+        let last = self.swaps.keys().last().max(self.errands.keys().last());
+        SwapId(last.map_or(1, |last| last.0.saturating_add(1)))
     }
 
     /// Begins a swap. A seller knows the other side's keys at once, a buyer does not.
@@ -254,12 +372,7 @@ impl Engine {
         agreed: Option<Entry>,
     ) -> Result<SwapId, EngineError> {
         self.check()?;
-        let id = SwapId(
-            self.swaps
-                .keys()
-                .last()
-                .map_or(1, |last| last.0.saturating_add(1)),
-        );
+        let id = self.next_id();
         let mut record = Record::new(start)?;
         let mut lines = vec![line(id, clock, record.start.encode())];
         if let Some(entry) = agreed {
@@ -271,14 +384,18 @@ impl Engine {
         Ok(id)
     }
 
-    /// Adds an entry to a swap. First the record in memory takes it over, because that is where an entry that does not
-    /// fit is refused, and then it goes to the disk. If the disk fails, nothing works any more until the next start. So
-    /// nobody ever acts on an entry that is not on the disk.
+    /// Adds an entry to a swap or errand. First the record in memory takes it over, because that is where an entry that
+    /// does not fit is refused, and then it goes to the disk. If the disk fails, nothing works any more until the next
+    /// start. So nobody ever acts on an entry that is not on the disk.
     pub(crate) fn save(&mut self, id: SwapId, clock: u64, entry: Entry) -> Result<(), EngineError> {
         self.check()?;
         let line = line(id, clock, entry.encode());
-        let record = self.swaps.get_mut(&id).ok_or(EngineError::UnknownSwap)?;
-        record.apply(clock, entry)?;
+        if let Some(record) = self.swaps.get_mut(&id) {
+            record.apply(clock, entry)?;
+        } else {
+            let errand = self.errands.get_mut(&id).ok_or(EngineError::UnknownSwap)?;
+            errand.apply(clock, entry)?;
+        }
         self.write(&[line])
     }
 
@@ -348,7 +465,15 @@ impl Engine {
     ) -> Result<Step, EngineError> {
         let record = self.swaps.get(&id).ok_or(EngineError::UnknownSwap)?;
         let patience = self.profile.stuck_after;
-        let (signed, waited) = match attempt(record, call, evm.nonce, evm.gas_price, chains.clock, patience) {
+        let attempt = attempt(
+            &record.signed,
+            call,
+            evm.nonce,
+            evm.gas_price,
+            chains.clock,
+            patience,
+        );
+        let (signed, waited) = match attempt {
             Attempt::Repeat(signed, waited) => (signed.clone(), waited),
             Attempt::Pause => return Ok(Step::Waiting(Waiting::NextTry(call))),
             Attempt::Sign => return self.sign(id, call, evm, chains),
@@ -459,7 +584,7 @@ impl Engine {
             deposit
         };
         let (nonce, price, patience) = (ethereum.nonce, ethereum.gas_price, self.profile.stuck_after);
-        match attempt(record, call, nonce, price, chains.clock, patience) {
+        match attempt(&record.signed, call, nonce, price, chains.clock, patience) {
             Attempt::Repeat(signed, _) => {
                 return Ok(match chains.evm.send_to_ethereum(&signed.raw) {
                     Ok(()) => Step::Waiting(Waiting::Transaction(carried.call)),
@@ -480,9 +605,7 @@ impl Engine {
         {
             return Ok(Step::Waiting(Waiting::Transaction(call)));
         }
-        let least =
-            same_number.map(|other| other.max_fee.saturating_add(other.max_fee / 8).saturating_add(1));
-        let least = least.max().unwrap_or(0).max(price);
+        let least = least_fee(same_number, price);
         let gas_limit = self.profile.gas_limit(call, 0);
         let affordable = ethereum.eth / u128::from(gas_limit.max(1));
         let wanted = price.saturating_mul(self.profile.fee_margin.into()).max(least);
@@ -498,6 +621,75 @@ impl Engine {
         };
         let signed = chains.evm.sign_on_ethereum(&order);
         self.save_signed(id, call, nonce, max_fee, signed, chains.clock)
+    }
+
+    /// Does one thing for an errand. It has only one transaction, so there is not much to decide.
+    fn step_errand(&mut self, id: SwapId, chains: &mut Chains<'_>) -> Result<Step, EngineError> {
+        let record = self.errands.get(&id).ok_or(EngineError::UnknownSwap)?;
+        if let Some(worked) = record.worked {
+            return Ok(Step::ErrandDone { worked });
+        }
+        let (errand, clock) = (&record.errand, chains.clock);
+        let view = match chains.evm.account(&errand.account, errand.on_ethereum) {
+            Ok(view) => view,
+            Err(error) => return Ok(Step::NoAnswer(error)),
+        };
+        // As soon as a transaction with this number is in a block, no other one can ever run.
+        let ran = |nonce| record.signed.iter().any(|signed| signed.nonce < nonce);
+        if ran(view.final_nonce) {
+            let hashes: Vec<Word> = record.signed.iter().map(|signed| signed.hash).collect();
+            return match chains.evm.errand_worked(errand, &hashes) {
+                Ok(worked) => {
+                    self.save(id, clock, Entry::ErrandDone { worked })?;
+                    Ok(Step::Moved)
+                }
+                Err(error) => Ok(Step::NoAnswer(error)),
+            };
+        }
+        if ran(view.nonce) {
+            return Ok(Step::Waiting(Waiting::Final));
+        }
+        let (price, patience) = (view.gas_price, self.profile.stuck_after);
+        if let Attempt::Repeat(signed, _) =
+            attempt(&record.signed, Call::Errand, view.nonce, price, clock, patience)
+        {
+            let sent = if errand.on_ethereum {
+                chains.evm.send_to_ethereum(&signed.raw)
+            } else {
+                chains.evm.send(&signed.raw)
+            };
+            return Ok(match sent {
+                Ok(()) => Step::Waiting(Waiting::Transaction(Call::Errand)),
+                Err(error) => Step::NoAnswer(error),
+            });
+        }
+
+        let least = least_fee(record.signed.iter(), price);
+        let wanted = price.saturating_mul(self.profile.fee_margin.into()).max(least);
+        let gas = u128::from(record.gas_limit.max(1));
+        let (eth, max_fee) = match errand.task {
+            // What is left of the fee stays in the account.
+            Task::SendEth { amount: None, .. } => {
+                (view.eth.saturating_sub(gas.saturating_mul(wanted)), wanted)
+            }
+            Task::SendEth {
+                amount: Some(amount), ..
+            } => (amount, wanted.min(view.eth.saturating_sub(amount) / gas)),
+            _ => (0, wanted.min(view.eth / gas)),
+        };
+        let nothing = eth == 0 && matches!(errand.task, Task::SendEth { .. });
+        if max_fee < least || nothing {
+            return Ok(Step::Waiting(Waiting::Fees));
+        }
+        let order = ErrandOrder {
+            errand,
+            eth,
+            nonce: view.nonce,
+            gas_limit: record.gas_limit,
+            max_fee,
+        };
+        let signed = chains.evm.sign_errand(&order);
+        self.save_signed(id, Call::Errand, view.nonce, max_fee, signed, clock)
     }
 
     fn save_signed(
@@ -537,14 +729,14 @@ enum Attempt<'a> {
 }
 
 fn attempt(
-    record: &Record,
+    signed: &[SignedCall],
     call: Call,
     nonce: u64,
     gas_price: u128,
     clock: u64,
     patience: u64,
 ) -> Attempt<'_> {
-    let same = || record.signed.iter().filter(|signed| signed.call == call);
+    let same = || signed.iter().filter(|signed| signed.call == call);
     let open = || same().filter(|signed| signed.nonce == nonce);
     if let Some(signed) = open().rfind(|signed| signed.max_fee >= gas_price) {
         let first = open().map(|signed| signed.at).min().unwrap_or(signed.at);
@@ -563,6 +755,13 @@ fn attempt(
         }
     }
     Attempt::Sign
+}
+
+/// The least that a new transaction must offer for one unit of gas, so that it takes the place of all others with the
+/// same number: an eighth more than any of them.
+fn least_fee<'a>(same_number: impl Iterator<Item = &'a SignedCall>, price: u128) -> u128 {
+    let fees = same_number.map(|other| other.max_fee.saturating_add(other.max_fee / 8).saturating_add(1));
+    fees.max().unwrap_or(0).max(price)
 }
 
 fn line(swap: SwapId, time: u64, (kind, content): (&str, Vec<u8>)) -> Line {
@@ -858,6 +1057,10 @@ mod tests {
         };
         let opened = || Entry::Opened { at: 5 };
         let paid = || vec![agreed(), opened(), payment(), Entry::PaymentOut];
+        let given_up = || {
+            let end = Entry::Finished(Outcome::Unpaid);
+            vec![agreed(), opened(), signed(Call::Refund), end]
+        };
         let cases: Vec<(Record, Entry)> = vec![
             (with(Role::Buyer, vec![]), opened()),
             (with(Role::Buyer, vec![]), signed(Call::Open)),
@@ -902,6 +1105,14 @@ mod tests {
                 with(Role::Buyer, vec![Entry::Finished(Outcome::NothingPaid)]),
                 agreed(),
             ),
+            // Only what was given up can go on, and nothing else happens to it before that.
+            (
+                with(Role::Buyer, vec![Entry::Finished(Outcome::NothingPaid)]),
+                Entry::Resumed,
+            ),
+            (with(Role::Buyer, vec![agreed()]), Entry::Resumed),
+            (with(Role::Buyer, given_up()), signed(Call::Payout)),
+            (with(Role::Buyer, given_up()), Entry::Finished(Outcome::Returned)),
             (with(Role::Seller, vec![agreed()]), payment()),
             (with(Role::Seller, vec![agreed(), opened()]), Entry::PaymentOut),
             (with(Role::Seller, vec![agreed(), opened(), payment()]), payment()),
@@ -924,6 +1135,9 @@ mod tests {
         for (number, (mut record, entry)) in cases.into_iter().enumerate() {
             assert!(record.apply(2, entry).is_err(), "case {number}");
         }
+        let mut record = with(Role::Buyer, given_up());
+        record.apply(2, Entry::Resumed).unwrap();
+        record.apply(2, signed(Call::Payout)).unwrap();
         // What is on Ethereum is no transaction for the inbox.
         let mut record = with(Role::Buyer, vec![agreed(), signed(Call::Ready)]);
         let deposit = Entry::Signed {

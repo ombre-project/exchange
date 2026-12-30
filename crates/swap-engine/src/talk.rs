@@ -442,15 +442,18 @@ impl Engine {
         ))?;
         if trade.confirmations < self.limits.least_confirmations(trade.omb_amount) {
             return Err(Refusal::NotAllowed(
-                "the user wants more confirmations for this amount",
+                "your settings want more confirmations for this amount",
             ));
         }
         if trade.omb_amount == 0 || trade.asset_amount == 0 {
             return Err(Refusal::Deal(DealError::Amount));
         }
+        if trade.omb_amount < profile.least_omb {
+            return Err(Refusal::NotAllowed("so little OMB is not worth the fees"));
+        }
         if trade.omb_amount > self.limits.omb_per_swap {
             return Err(Refusal::NotAllowed(
-                "the user does not allow this much OMB in one swap",
+                "your settings do not allow this much OMB in one swap",
             ));
         }
         Ok((factory, *times))
@@ -467,12 +470,14 @@ impl Engine {
         let (factory, _) = self.allowed(trade)?;
         if self.records().count() >= self.limits.swaps {
             return Err(Refusal::NotAllowed(
-                "the user does not allow more swaps at the same time",
+                "your settings do not allow more swaps at the same time",
             ));
         }
-        // Then no other swap can get in the way with a transaction from the same account.
-        if self.uses(&account) {
-            return Err(Refusal::NotAllowed("another swap uses this account"));
+        // Then nothing else can get in the way with a transaction from the same account.
+        if self.uses(&account) || self.errand_on_ethereum() {
+            return Err(Refusal::NotAllowed(
+                "something that is not finished uses the account",
+            ));
         }
 
         let place = Place {
@@ -489,6 +494,9 @@ impl Engine {
         let difference = chains.clock.abs_diff(evm.latest.time);
         if evm.alive != Some(true) || difference > self.profile.clock_tolerance {
             return Err(Refusal::NotPrepared(Waiting::Clock));
+        }
+        if !evm.fixed.factory {
+            return Err(Refusal::NotPrepared(Waiting::Factory));
         }
         let approvals = role == Role::Buyer && trade.asset != ETH;
         can_pay(
