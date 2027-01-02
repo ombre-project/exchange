@@ -4,7 +4,7 @@
 //! [`next`] only computes. It gets what is known about the swap and what the chains show now, and gives one step. The
 //! engine saves that step or does it, and then asks again. So it does not matter when the program was stopped.
 
-use crate::chain::{Call, EscrowState, EthereumView, EvmView, Incoming, Snapshot};
+use crate::chain::{Call, EscrowState, EthereumView, EvmView, Incoming, Ombre, Snapshot};
 use crate::profile::{ChainProfile, ETH, Times};
 use crate::record::{Agreed, Entry, Outcome, Record};
 use core::fmt;
@@ -13,8 +13,12 @@ use swap_keys::{EvmAddress, Role, SpendShare, Word};
 /// The buyer waits this long after T2 for OMB that the seller owes, before the swap counts as lost.
 const DAY: u64 = 24 * 3600;
 
-/// The agreed OMB payment, as this side's own node shows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ombre's checkpoint signers decide on every fifth block, a few minutes after it. If the last one that they have made
+/// final has more blocks on top than this, they are not at work.
+const MOST_ON_TOP: u64 = 30;
+
+/// The agreed OMB payment, as this side's own node shows it. Each state is better than the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Arrival {
     /// Nothing that is the agreed payment.
     Missing,
@@ -22,8 +26,45 @@ pub(crate) enum Arrival {
     Pool,
     /// It is in a block, with too few confirmations.
     Block,
-    /// It has the agreed confirmations.
+    /// It has the agreed confirmations. But if many blocks are rewritten, it can still disappear.
     Confirmed,
+    /// It has them, and a signed checkpoint covers it. Nobody can undo it any more.
+    Final,
+}
+
+/// What is certain about Ombre's blocks, whatever happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fixed {
+    /// The checkpoint signers have made this block final, and all blocks before it.
+    UpTo(u64),
+    /// The network has no such signers. There, the confirmations must be enough.
+    NoSigners,
+    /// Nobody knows it now, or it does not matter.
+    Unknown,
+}
+
+impl Fixed {
+    /// Asks this side's own node.
+    pub(crate) fn ask(ombre: &mut dyn Ombre) -> Self {
+        match ombre.fixed() {
+            Ok(Some(height)) => Self::UpTo(height),
+            Ok(None) => Self::NoSigners,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    fn covers(self, block: u64) -> bool {
+        match self {
+            Self::UpTo(height) => block <= height,
+            Self::NoSigners => true,
+            Self::Unknown => false,
+        }
+    }
+
+    /// Whether a payment that is sent now will be final in time: the signers are at work, on a chain with so many blocks.
+    pub(crate) fn keeps_up(self, blocks: u64) -> bool {
+        self.covers(blocks.saturating_sub(1 + MOST_ON_TOP))
+    }
 }
 
 /// What this side's own node shows at the joint address.
@@ -34,25 +75,34 @@ pub(crate) struct OmbView {
     pub(crate) empty: bool,
     /// Whether a block holds something that could be collected.
     pub(crate) in_a_block: bool,
+    /// Whether a payment that is sent now will be final in time.
+    pub(crate) in_time: bool,
 }
 
 impl OmbView {
     /// Judges what has arrived. Only one output of exactly the agreed amount counts, which can be spent at once and
     /// was not newly mined.
-    pub(crate) fn new(incoming: &[Incoming], amount: u64, confirmations: u32) -> Self {
+    pub(crate) fn new(
+        incoming: &[Incoming],
+        amount: u64,
+        confirmations: u32,
+        fixed: Fixed,
+        in_time: bool,
+    ) -> Self {
         let agreed = |i: &&Incoming| i.amount == amount && i.unlock_time == 0 && !i.coinbase;
-        let best = incoming.iter().filter(agreed).map(|i| i.blocks_after).max();
-        let arrival = match best {
+        let places = incoming.iter().filter(agreed).map(|i| i.block);
+        let arrival = match places.max_by_key(|block| block.map(|block| block.blocks_after)) {
             None => Arrival::Missing,
             Some(None) => Arrival::Pool,
-            Some(Some(blocks)) if blocks < confirmations => Arrival::Block,
-            Some(Some(_)) => Arrival::Confirmed,
+            Some(Some(block)) if block.blocks_after < confirmations => Arrival::Block,
+            Some(Some(block)) if !fixed.covers(block.height) => Arrival::Confirmed,
+            Some(Some(_)) => Arrival::Final,
         };
-        let in_a_block = incoming.iter().any(|i| i.blocks_after.is_some());
         Self {
             arrival,
             empty: incoming.is_empty(),
-            in_a_block,
+            in_a_block: incoming.iter().any(|i| i.block.is_some()),
+            in_time,
         }
     }
 }
@@ -99,6 +149,8 @@ pub enum Waiting {
     Omb,
     /// For the confirmations of the OMB payment.
     Confirmations,
+    /// For a signed checkpoint of Ombre. It must cover the OMB payment, or show that the signers are at work.
+    Checkpoint,
     /// For the chain to make blocks again.
     Chain,
     /// The seller waits for the buyer's `ready`, or for T1.
@@ -132,6 +184,7 @@ impl fmt::Display for Waiting {
             Self::Final => "until the last step is final",
             Self::Omb => "for the OMB payment",
             Self::Confirmations => "for the confirmations of the OMB payment",
+            Self::Checkpoint => "for a signed checkpoint of Ombre",
             Self::Chain => "for the EVM chain to make blocks again",
             Self::Ready => "for the buyer's confirmation, or for T1",
             Self::Claim => "for the seller's claim, or for T2",
@@ -246,9 +299,7 @@ pub(crate) fn next(record: &Record, view: &View, profile: &ChainProfile) -> Next
     };
 
     // With both halves of the key, the OMB belong to this side. Nothing else matters any more.
-    let arrived = view
-        .omb
-        .is_some_and(|omb| matches!(omb.arrival, Arrival::Block | Arrival::Confirmed));
+    let arrived = view.omb.is_some_and(|omb| omb.arrival >= Arrival::Block);
     if record.collected.is_some() {
         return match (record.role(), view.omb) {
             (_, None) => Next::Wait(Waiting::OmbreNode),
@@ -294,6 +345,15 @@ impl Situation<'_> {
 
     fn arrival(&self) -> Option<Arrival> {
         self.omb.map(|omb| omb.arrival)
+    }
+
+    /// Why nobody should pay now. Without the checkpoints, the buyer could not confirm the OMB in time.
+    fn ombre_is_not_ready(&self) -> Option<Waiting> {
+        match self.omb {
+            None => Some(Waiting::OmbreNode),
+            Some(omb) if !omb.in_time => Some(Waiting::Checkpoint),
+            Some(_) => None,
+        }
     }
 
     /// Whether this moment has passed for good. A sequencer can undo blocks that are not final, and can date new ones
@@ -378,8 +438,8 @@ impl Situation<'_> {
             if self.now.saturating_add(self.profile.open_margin) > open_by {
                 return finish(Outcome::NothingPaid);
             }
-            if self.omb.is_none() {
-                return Next::Wait(Waiting::OmbreNode);
+            if let Some(problem) = self.ombre_is_not_ready() {
+                return Next::Wait(problem);
             }
             if evm.alive != Some(true) || self.clock.abs_diff(evm.latest.time) > self.profile.clock_tolerance
             {
@@ -428,7 +488,7 @@ impl Situation<'_> {
         // so it is never too late to try.
         let refunding = self.record.has_signed(Call::Refund);
         let confirming = self.record.has_signed(Call::Ready);
-        if confirming || (self.arrival() == Some(Arrival::Confirmed) && !refunding) {
+        if confirming || (self.arrival() == Some(Arrival::Final) && !refunding) {
             return self.send(Call::Ready, d.buyer_safe, d.t1);
         }
         let give_up = match self.arrival() {
@@ -436,13 +496,16 @@ impl Situation<'_> {
             Some(Arrival::Missing) => self.now >= d.missing,
             Some(Arrival::Pool) | None => self.now >= d.decide,
             // If the refund came too late, the seller would have both halves of the key. Waiting is better then.
-            Some(Arrival::Block | Arrival::Confirmed) => self.now >= d.decide && self.now < d.buyer_last,
+            Some(Arrival::Block | Arrival::Confirmed | Arrival::Final) => {
+                self.now >= d.decide && self.now < d.buyer_last
+            }
         };
         if !give_up {
             return Next::Wait(match self.arrival() {
                 None => Waiting::OmbreNode,
                 Some(Arrival::Missing) => Waiting::Omb,
-                Some(_) => Waiting::Confirmations,
+                Some(Arrival::Pool | Arrival::Block) => Waiting::Confirmations,
+                Some(Arrival::Confirmed | Arrival::Final) => Waiting::Checkpoint,
             });
         }
         // As long as nothing has arrived, `a` is worth nothing. And once it is out, holding back protects nothing.
@@ -509,8 +572,8 @@ impl Situation<'_> {
         if evm.alive != Some(true) {
             return Next::Wait(Waiting::Chain);
         }
-        if self.omb.is_none() {
-            return Next::Wait(Waiting::OmbreNode);
+        if let Some(problem) = self.ombre_is_not_ready() {
+            return Next::Wait(problem);
         }
         if let Err(problem) = can_pay(Role::Seller, &ETH, 0, false, evm, self.profile) {
             return Next::Wait(problem);
@@ -525,8 +588,9 @@ impl Situation<'_> {
     fn claim(&self) -> Next {
         let (evm, d) = (self.evm, self.deadlines());
         if !self.record.delivered {
+            // The seller knows better than any checkpoint that these coins are not spent anywhere else.
             return match self.arrival() {
-                Some(Arrival::Confirmed) => Next::Save(Entry::Delivered),
+                Some(Arrival::Confirmed | Arrival::Final) => Next::Save(Entry::Delivered),
                 Some(_) => Next::Wait(Waiting::Confirmations),
                 None => Next::Wait(Waiting::OmbreNode),
             };

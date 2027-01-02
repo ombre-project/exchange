@@ -25,8 +25,9 @@ mod record;
 mod talk;
 
 pub use chain::{
-    AccountView, Call, Chains, ErrandOrder, EscrowState, EthereumOrder, EthereumView, Evm, EvmView, Incoming,
-    NoAnswer, Ombre, OmbreNode, Order, Passage, Payment, Place, Reserve, Sending, Signed, Snapshot, Watch,
+    AccountView, Call, Chains, ErrandOrder, EscrowState, EthereumOrder, EthereumView, Evm, EvmView, InBlock,
+    Incoming, NoAnswer, Ombre, OmbreNode, Order, Passage, Payment, Place, Reserve, Sending, Signed, Snapshot,
+    Watch,
 };
 pub use decide::{Deadlines, Waiting, turn};
 pub use engine::{Engine, EngineError, Step};

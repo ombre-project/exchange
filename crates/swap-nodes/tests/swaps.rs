@@ -5,7 +5,8 @@
 
 mod lab;
 use lab::evm::*;
-use lab::ombre::{OMB, nobody};
+use lab::ombre::{OMB, Ombred, nobody};
+use lab::signers::hash_at;
 use lab::world::*;
 use lab::{Relay, pass_on};
 use serde_json::{Value, json};
@@ -39,7 +40,10 @@ type Wealth = (u128, u128, u64);
 
 impl Stage {
     fn new(name: &str) -> Self {
-        let world = World::new(name);
+        Self::on(World::new(name))
+    }
+
+    fn on(world: World) -> Self {
         let access = ["buyer", "seller"].map(|name| world.access(name));
         let [buyer, seller] = access
             .each_ref()
@@ -188,6 +192,119 @@ fn two_swaps_go_well() {
             .iter()
             .all(|access| access.relays[0].asked.lock().unwrap().len() > 100)
     );
+}
+
+#[test]
+#[ignore = "needs anvil, the compiled contracts, ombred and ombre-wallet-rpc"]
+fn swaps_wait_for_the_checkpoint_signers() {
+    let mut stage = Stage::on(World::with_signers("signers"));
+    stage.talk(Role::Buyer, ETH);
+    stage.run(100, 1, BOTH);
+    stage.expect(SWAPPED);
+
+    // The signers go away when the OMB are on their way, and come back after two hours.
+    let begin = |stage: &mut Stage| {
+        stage.world.minutes(5);
+        stage.talk(Role::Buyer, ETH);
+        let paid = |stage: &Stage| stage.seller.engine.swap(stage.ids[1]).unwrap().omb_payment();
+        while paid(stage).is_none() {
+            stage.run(1, 1, BOTH);
+        }
+        stage.world.at_work = false;
+        stage.run(90, 5, BOTH);
+        let waits = Some(Step::Waiting(Waiting::Checkpoint));
+        assert_eq!(stage.work(BOTH)[0], waits);
+    };
+    begin(&mut stage);
+    stage.world.at_work = true;
+    stage.run(100, 5, BOTH);
+    stage.expect(SWAPPED);
+
+    // This time they come back too late. The payments go back after four hours, and nobody can begin another swap.
+    begin(&mut stage);
+    stage.run(200, 5, BOTH);
+    let collected = Some(Step::Waiting(Waiting::Collecting));
+    assert_eq!(stage.work(BOTH)[1], collected, "Ombre can still undo that");
+    assert_eq!(stage.outcomes(), [Some(Outcome::Returned), None]);
+    let (account, now) = (stage.buyer.account, stage.world.time);
+    let offer = stage
+        .buyer
+        .with(now, |e, c| e.offer(Role::Buyer, account, trade(ETH), c));
+    assert!(matches!(offer, Err(Refusal::NotPrepared(Waiting::Checkpoint))));
+    stage.world.at_work = true;
+    stage.run(15, 5, BOTH);
+    stage.expect([Outcome::Returned; 2]);
+}
+
+/// Somebody with more computers than everybody else, who mines a branch of his own. There, the seller pays nothing.
+struct Rival {
+    node: Ombred,
+    /// Where his branch begins.
+    from: u64,
+}
+
+impl Rival {
+    fn new(stage: &Stage) -> Self {
+        let folder = stage.world.folder.join("rival");
+        copy(template(), &folder);
+        let node = Ombred::start(&folder);
+        node.sees(&stage.world.ombre, node.height());
+        let from = node.height();
+        assert_eq!(from, stage.world.ombre.height());
+        Self { node, from }
+    }
+
+    /// Shows the others a branch with more work than theirs. Says whether they follow it.
+    fn attacks(&self, stage: &Stage) -> bool {
+        let honest = &stage.world.ombre;
+        let more = honest.height() + 10 - self.node.height();
+        self.node.mine(more, &nobody());
+        honest.sees(&self.node, self.from);
+        // He has spent the same coins in his branch. So whoever follows it cannot use the payment any more.
+        honest.forget();
+        hash_at(honest, self.from) == hash_at(&self.node, self.from)
+    }
+}
+
+/// Begins a swap, and lets a rival mine. Goes on until the buyer waits for this.
+fn with_a_rival(name: &str, signers_are_at_work: bool, until: Waiting) -> (Stage, Rival) {
+    let mut stage = Stage::on(World::with_signers(name));
+    let rival = Rival::new(&stage);
+    stage.world.at_work = signers_are_at_work;
+    stage.talk(Role::Buyer, ETH);
+    for _ in 0..60 {
+        if stage.work(BOTH)[0] == Some(Step::Waiting(until)) {
+            return (stage, rival);
+        }
+        stage.world.minutes(1);
+    }
+    panic!("the buyer does not wait {until}");
+}
+
+#[test]
+#[ignore = "needs anvil, the compiled contracts, ombred and ombre-wallet-rpc"]
+fn a_seller_who_rewrites_ombre_after_the_checkpoint() {
+    // The buyer has confirmed the OMB. Now the seller wants to have them back, and the payment as well.
+    let (mut stage, rival) = with_a_rival("too-late", true, Waiting::Claim);
+    assert!(!rival.attacks(&stage), "a signed block stays");
+    stage.run(100, 1, BOTH);
+    stage.expect(SWAPPED);
+}
+
+#[test]
+#[ignore = "needs anvil, the compiled contracts, ombred and ombre-wallet-rpc"]
+fn a_seller_who_rewrites_ombre_before_the_checkpoint() {
+    // The payment has its confirmations. That is not enough, because no checkpoint covers it.
+    let (mut stage, rival) = with_a_rival("in-time", false, Waiting::Checkpoint);
+    assert!(rival.attacks(&stage), "the chain with more work counts");
+    // The signers come back, and decide on the new chain. So the buyer takes the payment back.
+    stage.world.at_work = true;
+    let alone = [true, false];
+    assert_eq!(stage.work(alone)[0], Some(Step::Waiting(Waiting::Omb)));
+    stage.run(150, 5, alone);
+    assert_eq!(stage.outcomes(), [Some(Outcome::Returned), None]);
+    stage.run(100, 5, BOTH);
+    stage.expect([Outcome::Returned; 2]);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use swap_engine::{ChainProfile, Limits};
+use swap_keys::Network;
 use swap_nodes::Login;
 
 /// What a new settings file contains.
@@ -22,6 +23,11 @@ pub struct Settings {
     pub ombred_login: Option<Login>,
     pub sources: Vec<String>,
     pub ethereum_source: Option<String>,
+    pub algorand_sources: Vec<String>,
+    /// The port of a SOCKS5 proxy, through which all these sources are asked.
+    pub proxy: Option<u16>,
+    /// Who signs the checkpoints of a private Ombre. The profile knows that of all others.
+    pub test_signers: Vec<String>,
     pub backup: Option<PathBuf>,
     pub limits: Limits,
     pub offers: Vec<Offer>,
@@ -53,7 +59,14 @@ impl Settings {
         }
         // Each of these takes its lines out. What is left at the end is a mistake.
         let mut all = |name: &str| lines.remove(name).unwrap_or_default();
-        let sources = all("source").iter().map(|line| line.value.into()).collect();
+        let texts = |lines: &[Line<'_>]| lines.iter().map(|line| line.value.to_owned()).collect();
+        let (sources, algorand_sources) = (texts(&all("source")), texts(&all("algorand-source")));
+        // As the option of ombred with the same name, this works only on a private network.
+        let test_signers = if profile.network == Network::Regtest {
+            texts(&all("test-signer-list"))
+        } else {
+            Vec::new()
+        };
         let least = profile.times[0].confirmations;
         let (rules, offers) = (all("confirmations"), all("offer"));
         let mut one = |name: &str| match all(name)[..] {
@@ -75,6 +88,7 @@ impl Settings {
         });
         let ombred_login = login.transpose()?;
         let ethereum_source = text(one("ethereum-source")?);
+        let proxy = one("proxy")?.map(Line::port).transpose()?;
         let backup = text(one("backup")?).map(PathBuf::from);
         let line = one("most-omb")?.ok_or("`most-omb` is missing")?;
         let omb_per_swap = read_omb(line.value).ok_or(line.wrong("this is no amount of OMB"))?;
@@ -127,6 +141,9 @@ impl Settings {
             ombred_login,
             sources,
             ethereum_source,
+            algorand_sources,
+            proxy,
+            test_signers,
             backup,
             limits,
             offers: read,
@@ -179,6 +196,7 @@ mod tests {
             (29_744, 28_750, 9050)
         );
         assert!(settings.sources.len() == 3 && settings.ethereum_source.is_some());
+        assert!(settings.algorand_sources.len() == 1 && settings.proxy.is_none());
         assert_eq!((settings.limits.swaps, settings.pause), (1, 20));
         assert_eq!(settings.limits.confirmations, [(0, 20)]);
         assert!(settings.offers.is_empty() && settings.backup.is_none() && settings.ombred_login.is_none());
@@ -193,6 +211,11 @@ mod tests {
             (2, 2)
         );
         assert!(settings.backup.is_some() && settings.ombred_login.is_some());
+        assert_eq!((settings.algorand_sources.len(), settings.proxy), (2, Some(9050)));
+        // Everybody can reach all of these servers.
+        let servers = settings.sources.iter().chain(&settings.ethereum_source);
+        let mut servers = servers.chain(&settings.algorand_sources);
+        assert!(servers.all(|server| server.starts_with("https://")));
     }
 
     #[test]
@@ -205,6 +228,9 @@ mod tests {
             source = http://127.0.0.1:1/a=b
             source = https://b
             ethereum-source = https://c
+            algorand-source = https://d
+            algorand-source = https://e/f X-Key: a=b
+            proxy = 1080
             backup = /media/a stick
             most-omb = 12.5
             swaps = 20
@@ -226,6 +252,8 @@ mod tests {
         assert_eq!(settings.wallet_program, Path::new("/a folder/ombre-wallet-rpc"));
         assert_eq!(settings.sources, ["http://127.0.0.1:1/a=b", "https://b"]);
         assert_eq!(settings.ethereum_source.as_deref(), Some("https://c"));
+        assert_eq!(settings.algorand_sources, ["https://d", "https://e/f X-Key: a=b"]);
+        assert_eq!(settings.proxy, Some(1080));
         assert_eq!(settings.backup.as_deref(), Some(Path::new("/media/a stick")));
         assert_eq!(
             (settings.limits.omb_per_swap, settings.limits.swaps),
@@ -235,6 +263,19 @@ mod tests {
         assert_eq!(settings.limits.least_confirmations(10_000_000_000), 60);
         assert_eq!(settings.limits.least_confirmations(100_000_000_000), 120);
         assert_eq!((settings.offers.len(), settings.pause), (2, 1));
+    }
+
+    #[test]
+    fn only_a_private_network_has_signers_in_its_settings() {
+        let text =
+            "ombred-port = 5\nmost-omb = 10\ntest-signer-list = 1:0:2:3:4\ntest-signer-list = 2:5:2:3:4";
+        let signers = |profile| Settings::read(text, &profile).map(|settings| settings.test_signers);
+        let private = signers(ChainProfile::PRIVATE).unwrap();
+        assert_eq!(private, ["1:0:2:3:4", "2:5:2:3:4"]);
+        for public in [ChainProfile::ARBITRUM_SEPOLIA, ChainProfile::ARBITRUM_ONE] {
+            let error = signers(public).unwrap_err();
+            assert_eq!(error, "line 3: there is no setting `test-signer-list`");
+        }
     }
 
     #[test]
@@ -249,6 +290,11 @@ mod tests {
             ("listen = 0", "line 3: this is no number from 1 to 65535"),
             ("tor = 65536", "this is no number from 1 to 65535"),
             ("tor = x", "this is no number from 1 to 65535"),
+            (
+                "proxy = 127.0.0.1:9050",
+                "line 3: this is no number from 1 to 65535",
+            ),
+            ("proxy = 1\nproxy = 2", "line 4: there can be only one `proxy`"),
             ("ombred-login = me", "this is not `name:password`"),
             ("swaps = 0", "this is no number from 1 to 20"),
             ("swaps = 21", "this is no number from 1 to 20"),

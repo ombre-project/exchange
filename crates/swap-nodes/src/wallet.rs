@@ -23,7 +23,14 @@ const START_LIMIT: Duration = Duration::from_secs(60);
 const END_LIMIT: Duration = Duration::from_secs(60);
 
 /// Runs a program until the other end of the standard input is closed. That also happens when this process is killed.
-const UNTIL_THE_PARENT_ENDS: &str = r#""$@" & child=$!; read _; kill "$child"; wait "$child""#;
+/// If the program ends by itself, the shell ends as well.
+const UNTIL_THE_PARENT_ENDS: &str = r#"
+exec 3<&0
+"$@" 3<&- & child=$!
+{ read _; kill "$child"; } <&3 &
+wait "$child"
+kill "$!" 2>/dev/null
+"#;
 
 /// Where the user's own Ombre node is, and how to run the wallets.
 pub struct OmbreSettings {
@@ -35,6 +42,13 @@ pub struct OmbreSettings {
     pub node_login: Option<Login>,
     /// The Ombre network of the node.
     pub network: Network,
+    /// Who signs the checkpoints of that network, as in the profile. If nobody does, only the confirmations count.
+    pub signers: Vec<String>,
+    /// Up to three nodes of Algorand, which can read what the signers have decided: `URL`, or `URL NAME: KEY` with a
+    /// header. Without any, the signatures alone count.
+    pub algorand: Vec<String>,
+    /// The port of a SOCKS5 proxy on this computer, through which these nodes are asked.
+    pub proxy: Option<u16>,
     /// A folder for the wallets and their logs. It is made if it does not exist.
     pub folder: PathBuf,
     /// The wallets listen on two free ports among these.
@@ -43,8 +57,8 @@ pub struct OmbreSettings {
 
 /// One running `ombre-wallet-rpc`. It has at most one wallet open at a time.
 pub(crate) struct Wallet {
+    /// The shell that runs it.
     process: Child,
-    port: u16,
     server: Server,
     files: PathBuf,
 }
@@ -132,7 +146,6 @@ impl Wallet {
         let url = format!("http://127.0.0.1:{port}");
         let mut wallet = Self {
             process,
-            port,
             server: Server::new(&url, "/json_rpc", Some(login), TIMEOUT)?,
             files,
         };
@@ -165,9 +178,23 @@ impl Wallet {
         self.server.call(method, parameters)
     }
 
-    /// Whether the program has ended, for example because the computer had no memory left for it.
-    pub(crate) fn is_gone(&self) -> bool {
-        is_free(self.port)
+    /// Reads all new blocks of the node. If more than 100 have changed, the wallet does not go on by itself, because a
+    /// false node could show it another chain. This one belongs to the user, and a signed checkpoint can lead it to
+    /// another chain even after a long time. So the wallet reads everything again.
+    pub(crate) fn refresh(&mut self) -> Result<(), NoAnswer> {
+        match self.call("refresh", json!({})) {
+            Err(Failure::Refused { message, .. }) if message.starts_with("reorg exceeds maximum") => {
+                self.call("rescan_blockchain", json!({}))?;
+            }
+            result => drop(result?),
+        }
+        Ok(())
+    }
+
+    /// Whether the program has ended, for example because the computer had no memory left for it. Its port says nothing
+    /// about that, because another program can have it by now.
+    pub(crate) fn is_gone(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(Some(_)))
     }
 
     pub(crate) fn error(&self, what: &str) -> NoAnswer {

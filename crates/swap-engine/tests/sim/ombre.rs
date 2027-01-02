@@ -9,6 +9,17 @@ use swap_keys::*;
 /// Ombre lets nobody spend a younger output.
 const SPENDABLE_AGE: u64 = 10;
 
+/// What the signers of the checkpoints do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signers {
+    /// This Ombre has none.
+    Nobody,
+    /// Every fifth block becomes final as soon as there are five more on top of it.
+    AtWork,
+    /// Nothing more becomes final.
+    Away,
+}
+
 /// Something that somebody can spend.
 #[derive(Clone, Debug)]
 pub struct Coin {
@@ -39,10 +50,19 @@ pub struct OmbreChain {
     /// The time between two blocks.
     pub block_time: u64,
     last_block: u64,
+    pub signers: Signers,
+    /// The height of the last block that the signers have made final.
+    pub fixed: u64,
     /// The nodes of these wallets do not answer.
     pub silent: HashSet<String>,
+    /// These wallets cannot find out what is final.
+    pub unsure: HashSet<String>,
+    /// How often each wallet has asked for that.
+    pub asked: HashMap<String, usize>,
     /// These wallets do not send anything on, but say that they did.
     pub deaf: HashSet<String>,
+    /// Happens right after the next answer about what is final or what has arrived.
+    pub in_between: Option<fn(&mut OmbreChain)>,
     /// Own addresses of the wallets.
     addresses: HashMap<String, String>,
 }
@@ -55,8 +75,13 @@ impl OmbreChain {
             txs: Vec::new(),
             block_time: 60,
             last_block: now,
+            signers: Signers::AtWork,
+            fixed: 990,
             silent: HashSet::new(),
+            unsure: HashSet::new(),
+            asked: HashMap::new(),
             deaf: HashSet::new(),
+            in_between: None,
             addresses: HashMap::new(),
         }
     }
@@ -92,10 +117,22 @@ impl OmbreChain {
             }
         }
         self.height += 1;
+        if self.signers == Signers::AtWork {
+            self.fixed = self.fixed.max((self.height - 6) / 5 * 5);
+        }
+    }
+
+    /// How many blocks can be undone.
+    pub fn open_blocks(&self) -> u64 {
+        match self.signers {
+            Signers::Nobody => self.height,
+            _ => self.height - 1 - self.fixed,
+        }
     }
 
     /// Takes away the newest blocks. What was in them is gone, and not in the pool either.
     pub fn undo(&mut self, blocks: u64) {
+        assert!(blocks <= self.open_blocks(), "nobody can undo a final block");
         self.height -= blocks;
         for tx in &mut self.txs {
             if tx.block.is_some_and(|block| block >= self.height) {
@@ -104,11 +141,42 @@ impl OmbreChain {
         }
     }
 
+    /// Somebody with most of the computers rewrites everything that is not final. His own payments are gone, because he
+    /// has spent the coins in the new blocks. The transactions of all others wait for a block again.
+    pub fn rewrite(&mut self, wallet: &str) {
+        let first = self.height - self.open_blocks();
+        let own = |tx: &Tx| self.coins[tx.inputs[0]].owner == wallet;
+        let again = |tx: &Tx| tx.block.is_some_and(|block| block >= first) && !own(tx);
+        let again: Vec<bool> = self.txs.iter().map(again).collect();
+        self.undo(self.open_blocks());
+        for (tx, again) in self.txs.iter_mut().zip(again) {
+            tx.sent |= again;
+        }
+    }
+
     /// The transaction in a block that spends this coin.
     fn spent_in(&self, coin: usize) -> Option<usize> {
         self.txs
             .iter()
             .position(|tx| tx.block.is_some() && tx.inputs.contains(&coin))
+    }
+
+    /// What the node of this wallet says about the last final block.
+    pub fn last_fixed(&mut self, wallet: &str) -> Result<Option<u64>, NoAnswer> {
+        *self.asked.entry(wallet.into()).or_default() += 1;
+        let fixed = match self.signers {
+            _ if self.unsure.contains(wallet) => Err(NoAnswer("nobody confirms the checkpoint".into())),
+            Signers::Nobody => Ok(None),
+            _ => Ok(Some(self.fixed)),
+        };
+        self.happen_in_between();
+        fixed
+    }
+
+    fn happen_in_between(&mut self) {
+        if let Some(happen) = self.in_between.take() {
+            happen(self);
+        }
     }
 
     /// How many blocks follow the block of a transaction.
@@ -211,6 +279,13 @@ impl OmbreChain {
         self.txs.push(other);
     }
 
+    /// What a wallet shows at a joint address.
+    pub fn shown(&mut self, address: &str) -> Vec<Incoming> {
+        let incoming = self.incoming(address);
+        self.happen_in_between();
+        incoming
+    }
+
     pub fn incoming(&self, address: &str) -> Vec<Incoming> {
         let coins = self.coins.iter().filter(|coin| coin.owner == address);
         let visible = coins.filter(|coin| {
@@ -221,9 +296,13 @@ impl OmbreChain {
             amount: coin.amount,
             unlock_time: coin.unlock_time,
             coinbase: coin.coinbase,
-            blocks_after: coin
+            block: coin
                 .from
-                .map_or(Some(1000), |tx| Some(self.blocks_after(tx)? as u32)),
+                .map_or(Some(0), |tx| self.txs[tx].block)
+                .map(|height| InBlock {
+                    height,
+                    blocks_after: (self.height - 1 - height) as u32,
+                }),
         });
         incoming.collect()
     }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! The user's own Ombre node, the user's wallet, and the wallets for the joint addresses.
 
-use crate::abi::keccak256;
+use crate::abi::{bytes_in, keccak256};
+use crate::algorand::Algorand;
+use crate::checkpoint::{Signer, Signers};
 use crate::rpc::{Failure, Server, hex};
 use crate::wallet::{OmbreSettings, Wallet};
 use serde_json::{Value, json};
@@ -16,6 +18,10 @@ const NODE_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVING_LIMIT: Duration = Duration::from_secs(60);
 /// Ombre lets nobody spend a younger output. After as many blocks, everybody counts a transaction as certain.
 const CERTAIN: u64 = 10;
+/// If the checkpoint signers are away, a day of blocks must do. Ombre's nodes undo a block only for a checkpoint once it
+/// has 600 others on top and they have had it for ten hours. 600 blocks alone can come faster than that, a day of them
+/// cannot, because the difficulty follows the last 720 blocks.
+const FIRM: u64 = 1440;
 /// How much of the balance stays for the fee of a payment.
 const FEE_RESERVE: u64 = 100_000_000;
 /// An output that nobody can spend for more blocks than this does not count.
@@ -39,12 +45,16 @@ pub struct OmbreNodes {
     spent: BTreeMap<Word, u64>,
     /// The login for the node. A wallet has to be told after it was opened.
     node_login: Option<(String, Value)>,
-    problem: Option<String>,
+    signers: Signers,
+    algorand: Algorand,
+    problems: Vec<String>,
 }
 
 impl OmbreNodes {
     /// Starts two wallet programs. They end together with this program, however it ends.
     pub fn start(settings: OmbreSettings) -> Result<Self, NoAnswer> {
+        let signers = Signers::read(settings.network, &settings.signers)?;
+        let algorand = Algorand::new(&settings.algorand, settings.proxy)?;
         let own = Wallet::start(&settings, "own", true)?;
         // The OMB at a joint address must stay within reach, whatever Ombre undoes.
         let joint = Wallet::start(&settings, "joint", false)?;
@@ -62,7 +72,9 @@ impl OmbreNodes {
             open: None,
             spent: BTreeMap::new(),
             node_login: login,
-            problem: None,
+            signers,
+            algorand,
+            problems: Vec::new(),
         })
     }
 
@@ -149,7 +161,7 @@ impl OmbreNodes {
 
     /// How much OMB the user's wallet has, and how much of that it can spend now.
     pub fn funds(&mut self) -> Result<(u64, u64), NoAnswer> {
-        self.own.call("refresh", json!({}))?;
+        self.own.refresh()?;
         let balance = self.own.call("get_balance", json!({"account_index": 0}))?;
         Ok((
             number(&balance, "balance")?,
@@ -160,7 +172,7 @@ impl OmbreNodes {
     /// Sends OMB from the user's wallet to somebody: this amount, or everything that can be spent now. Gives the
     /// transaction IDs.
     pub fn send_omb(&mut self, to: &str, amount: Option<u64>) -> Result<Vec<Word>, NoAnswer> {
-        self.own.call("refresh", json!({}))?;
+        self.own.refresh()?;
         if let Some(amount) = amount {
             let transfer = json!({"destinations": [{"address": to, "amount": amount}], "account_index": 0});
             let sent = self.own.call("transfer", transfer)?;
@@ -172,9 +184,9 @@ impl OmbreNodes {
         hashes.map(word).collect()
     }
 
-    /// Why the last look at the node or at a joint address brought nothing. The engine only knows that it did not.
-    pub fn problem(&self) -> Option<&str> {
-        self.problem.as_deref()
+    /// What did not work since the node was asked last about itself. The engine only knows that something did not.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
     }
 
     /// The main address of the user's wallet.
@@ -192,7 +204,7 @@ impl OmbreNodes {
     /// wallet would still show what Ombre has undone in the meantime.
     fn follow(&mut self) -> Result<u64, NoAnswer> {
         let before = self.height()?;
-        self.joint.call("refresh", json!({}))?;
+        self.joint.refresh()?;
         let height = number(&self.joint.call("get_height", json!({}))?, "height")?;
         if !(before..=self.height()?).contains(&height) {
             return Err(self.joint.error("the wallet has other blocks than the node"));
@@ -262,14 +274,18 @@ impl OmbreNodes {
         for output in list(&outputs, "transfers") {
             let transaction = by_hash.get(&output["tx_hash"].as_str());
             let transaction = *transaction.ok_or(self.joint.error("an output without its transaction"))?;
-            let after = height.checked_sub(number(output, "block_height")? + 1);
+            let block = number(output, "block_height")?;
+            let after = height.checked_sub(block + 1);
             let after = after.ok_or(self.joint.error("an output in a block that does not exist"))?;
             found.push(Output {
                 incoming: Incoming {
                     amount: number(output, "amount")?,
                     unlock_time: number(transaction, "unlock_time")?,
                     coinbase: transaction["type"] == "block",
-                    blocks_after: Some(u32::try_from(after).unwrap_or(u32::MAX)),
+                    block: Some(InBlock {
+                        height: block,
+                        blocks_after: u32::try_from(after).unwrap_or(u32::MAX),
+                    }),
                 },
                 key_image: output["key_image"].clone(),
                 spent: output["spent"] == true,
@@ -283,7 +299,7 @@ impl OmbreNodes {
                         amount: amount.as_u64().ok_or(self.joint.error("no amount"))?,
                         unlock_time: number(transaction, "unlock_time")?,
                         coinbase: false,
-                        blocks_after: None,
+                        block: None,
                     },
                     key_image: Value::Null,
                     spent: false,
@@ -346,19 +362,24 @@ fn word(digits: &str) -> Result<Word, NoAnswer> {
     crate::abi::word_in(&format!("0x{digits}").into()).ok_or(NoAnswer("Ombre's answer has no hash".into()))
 }
 
+/// A node that has not finished can ask a stranger's node instead.
+fn is_from_a_stranger(answer: &Value) -> bool {
+    answer["was_bootstrap_ever_used"] == true || answer["untrusted"] == true
+}
+
 impl OmbreNodes {
     fn ask_node(&mut self) -> Result<OmbreNode, NoAnswer> {
         let info = self.node.call("get_info", json!({}))?;
-        // A node that has not finished can ask a stranger's node instead.
-        if info["was_bootstrap_ever_used"] == true || info["untrusted"] == true {
+        if is_from_a_stranger(&info) {
             return Err(NoAnswer(
                 "the Ombre node passes on the answers of another node".into(),
             ));
         }
         // The node knows a chain with more work, but does not follow it, because that would undo too many blocks. Until
-        // it is clear which of the two chains counts, an OMB payment on either of them proves nothing.
+        // it is clear which of the two chains counts, an OMB payment on either of them proves nothing. Where there are
+        // checkpoints, they decide that, and nobody can keep the swaps back by mining another chain.
         let refused = number(&info, "refused_height")?;
-        if refused != 0 {
+        if refused != 0 && self.signers.is_empty() {
             return Err(NoAnswer(format!(
                 "the Ombre node refuses a chain with more work, up to height {refused}"
             )));
@@ -374,6 +395,35 @@ impl OmbreNodes {
         })
     }
 
+    /// The height of the last signed checkpoint, if everything about it is right.
+    fn checkpoint(&mut self) -> Result<u64, NoAnswer> {
+        // The answer is about the last block that is final for the node, and about the signers for that block.
+        let answer = self.node.call("get_checkpoint", json!({}))?;
+        let record = bytes_in(&format!("0x{}", text(&answer, "record")?).into()).unwrap_or_default();
+        if record.is_empty() || is_from_a_stranger(&answer) {
+            return Err(NoAnswer(
+                "your node has none yet. With the option --no-notary, it never gets any".into(),
+            ));
+        }
+        let signers = list(&answer, "signers");
+        let counts = |place: usize, signer: &Signer| {
+            let said = signers.get(place);
+            said.is_some_and(|said| said["key"] == hex(&signer.key) && said["counts"] == true)
+        };
+        let (in_force, checkpoint) = self.signers.check(&record, counts)?;
+        let (height, hash) = (checkpoint.height, hex(&checkpoint.hash));
+        if answer["checkpoint_height"] != height
+            || answer["height"] != height
+            || answer["checkpoint_hash"] != hash
+        {
+            return Err(NoAnswer(
+                "your node says different things about the last one".into(),
+            ));
+        }
+        self.algorand.confirm(in_force, checkpoint)?;
+        Ok(height)
+    }
+
     fn look(&mut self, watch: &Watch<'_>) -> Result<Vec<Incoming>, NoAnswer> {
         self.open(watch, None)?;
         let height = self.follow()?;
@@ -383,16 +433,27 @@ impl OmbreNodes {
 
     /// Remembers why something brought no result.
     fn note<T>(&mut self, result: Result<T, NoAnswer>) -> Result<T, NoAnswer> {
-        self.problem = result.as_ref().err().map(|error| error.0.clone());
+        self.problems
+            .extend(result.as_ref().err().map(|error| error.0.clone()));
         result
     }
 }
 
 impl Ombre for OmbreNodes {
-    /// The engine asks this before everything else, so it is also the moment to look after the wallet programs.
+    /// The engine asks this before everything else, so it is also the moment to look after the wallet programs, and to
+    /// forget the old problems.
     fn node(&mut self) -> Result<OmbreNode, NoAnswer> {
+        self.problems.clear();
         let result = self.revive().and_then(|()| self.ask_node());
         self.note(result)
+    }
+
+    fn fixed(&mut self) -> Result<Option<u64>, NoAnswer> {
+        if self.signers.is_empty() {
+            return Ok(None);
+        }
+        let result = self.checkpoint().map(Some);
+        self.note(result.map_err(|error| NoAnswer(format!("Ombre's signed checkpoints: {}", error.0))))
     }
 
     fn new_address(&mut self) -> Result<String, NoAnswer> {
@@ -438,7 +499,7 @@ impl Ombre for OmbreNodes {
     }
 
     fn make_payment(&mut self, address: &str, amount: u64) -> Result<Payment, NoAnswer> {
-        self.own.call("refresh", json!({}))?;
+        self.own.refresh()?;
         let transfer = json!({
             "destinations": [{"address": address, "amount": amount}],
             "account_index": 0,
@@ -504,6 +565,8 @@ impl Ombre for OmbreNodes {
         key: &JointSpendKey,
         to: &str,
     ) -> Result<Option<Word>, NoAnswer> {
+        // As in the engine, first the checkpoint and then the wallet
+        let fixed = self.fixed();
         self.open(watch, Some(key))?;
         let height = self.follow()?;
         let wanted = json!({"out": true, "pending": true, "account_index": 0});
@@ -528,9 +591,17 @@ impl Ombre for OmbreNodes {
         if !list(&sent, "pending").is_empty() || outputs.iter().filter(matters).any(soon) {
             return Ok(None);
         }
+        // As long as Ombre can undo the transaction, the OMB may have to be sent on again.
+        let is_certain = |block: u64| {
+            let covered = match &fixed {
+                Ok(fixed) => fixed.is_none_or(|fixed| block <= fixed),
+                Err(_) => false,
+            };
+            block + if covered { CERTAIN } else { FIRM } < height
+        };
         let mut last = None;
         for transaction in list(&sent, "out") {
-            if number(transaction, "height")? + CERTAIN >= height {
+            if !is_certain(number(transaction, "height")?) {
                 return Ok(None);
             }
             last = Some(word(text(transaction, "txid")?)?);

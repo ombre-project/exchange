@@ -15,7 +15,7 @@
 #
 # The tests of crates/swap-nodes and crates/ombre-exchange start real nodes: Foundry's Anvil and Ombre's programs. All
 # of them listen only on 127.0.0.1, on ports from 21000 to 26999, and keep their files in target/tmp. One test needs up
-# to 700 MB, and as many run at once as the memory and the cores allow. Compiling the Rust code needs up to 3 GB for a
+# to 800 MB, and as many run at once as the memory and the cores allow. Compiling the Rust code needs up to 3 GB for a
 # few seconds on a computer with 16 cores. A command that runs longer than LIMIT is stopped, and no test leaves a
 # process behind.
 #
@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LIMIT = 1800   # seconds
 WIDTH = 100
 REAL_NODES = {"swap-nodes": "--lib", "ombre-exchange": "--bins"}   # the crates with such tests, and their other tests
-NEED_OMBRE = {"ombre", "swaps", "program"}   # these test files need Ombre's programs, too
+NEED_OMBRE = {"checkpoints", "ombre", "swaps", "program"}   # these test files need Ombre's programs, too
 PORTS = range(21000, 27000)                  # every program that a test starts listens on some of these
 
 def start_line(path: str) -> str:

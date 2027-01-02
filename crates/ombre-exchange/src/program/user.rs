@@ -279,17 +279,33 @@ impl Program {
     pub(super) fn status(&mut self) {
         let profile = self.parts.profile;
         let network = (profile.network.nettype(), profile.network.genesis());
-        let ombre = match self.parts.ombre.node() {
-            Err(error) => error.to_string(),
+        let node = self.parts.ombre.node();
+        self.show(&match &node {
+            Err(error) => format!("Ombre: {error}"),
             Ok(node) if (&*node.nettype, node.genesis) != network => {
-                format!("your node belongs to another network, {}", node.nettype)
+                format!("Ombre: your node belongs to another network, {}", node.nettype)
             }
             Ok(node) if !node.synchronized => {
-                format!("your node has {} blocks, and there are more", node.height)
+                format!("Ombre: your node has {} blocks, and there are more", node.height)
             }
-            Ok(node) => format!("your node has all {} blocks", node.height),
-        };
-        self.show(&format!("Ombre: {ombre}"));
+            Ok(node) => format!("Ombre: your node has all {} blocks", node.height),
+        });
+        if let Ok(node) = node {
+            let text = match self.parts.ombre.fixed() {
+                Err(error) => Some(format!("{}. Without them, no swap can begin", error.0)),
+                Ok(fixed) => fixed.map(|fixed| {
+                    let at_work = if node.is_settled(Some(fixed)) {
+                        ""
+                    } else {
+                        ". That is too old: the signers are not at work, so no swap can begin"
+                    };
+                    format!("Ombre's signed checkpoints: everything up to block {fixed} is final{at_work}")
+                }),
+            };
+            if let Some(text) = text {
+                self.show(&text);
+            }
+        }
         let (funds, address) = (self.parts.ombre.funds(), self.parts.ombre.address());
         self.show(&match funds.and_then(|funds| Ok((funds, address?))) {
             Ok(((all, now), address)) => {
@@ -447,7 +463,7 @@ impl Program {
             for (what, time) in [
                 ("the seller sends the OMB until", deadlines.pay),
                 (
-                    "without enough confirmations, the buyer takes the payment back from",
+                    "if the OMB are not final by then, the buyer takes the payment back from",
                     deadlines.decide,
                 ),
                 (

@@ -4,6 +4,7 @@
 
 mod sim;
 use sim::evm::TOKEN;
+use sim::ombre::Signers;
 use sim::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use swap_engine::*;
@@ -53,6 +54,10 @@ struct Trouble {
     high_price: u128,
     paused: (u64, u64),
     silent: [(u64, u64); 4],
+    /// When Ombre's checkpoint signers are away, unless there are none at all.
+    away: Option<(u64, u64)>,
+    /// When one of the two cannot find out what they have decided.
+    unsure: [(u64, u64); 2],
     lost: Vec<usize>,
 }
 
@@ -66,13 +71,16 @@ impl Trouble {
             r.pick(30, 90)
         };
         let none = (u64::MAX, u64::MAX);
+        let away = (!r.one_in(4)).then(|| if r.one_in(2) { r.some_time(300) } else { none });
         let mut maybe = |longest| if r.one_in(2) { r.some_time(longest) } else { none };
         Self {
+            away,
             outage: maybe(470),
             ethereum_full: maybe(300),
             fees: maybe(300),
             paused: maybe(3000),
             silent: [maybe(200), maybe(200), maybe(200), maybe(200)],
+            unsure: [maybe(200), maybe(200)],
             high_price: [95_000_000, 3_000_000_000][r.pick(0, 2) as usize],
             undone: r.pick(0, 200),
             omb_undone: r.pick(0, 200),
@@ -98,8 +106,17 @@ impl Trouble {
         for number in self.lost.drain(..) {
             world.evm.send(number);
         }
+        world.ombre.signers = match self.away {
+            None => Signers::Nobody,
+            Some(away) if now(away) => Signers::Away,
+            Some(_) => Signers::AtWork,
+        };
+        let unsure = ["buyer", "seller"].into_iter().zip(self.unsure);
+        let unsure = unsure.filter(|(_, time)| now(*time));
+        world.ombre.unsure = unsure.map(|(wallet, _)| wallet.into()).collect();
         if minute == self.omb_undone {
-            world.ombre.undo(9);
+            let blocks = world.ombre.open_blocks().min(9);
+            world.ombre.undo(blocks);
         }
         let mut set = |silent: bool, account, wallet: &str, evm: bool| {
             if evm && silent {
@@ -213,6 +230,9 @@ fn an_honest_buyer_and_a_dishonest_seller() {
             trouble.silent[0] = (u64::MAX, u64::MAX);
             trouble.ethereum_full = (u64::MAX, u64::MAX);
         }
+        // Somebody with most of Ombre's computers can also undo everything that is not final. If this Ombre has no
+        // signers, nothing helps against that but waiting for even more blocks.
+        let rewrites = (trouble.away.is_some() && r.one_in(2)).then(|| r.pick(5, 300));
         // The buyer stays until the refund or `ready` is in a block for sure, and may be away later. If it takes the
         // way through Ethereum, the program must be there after a day, to force it in.
         let away = (r.pick(300, 4000), r.pick(0, 1200));
@@ -222,6 +242,9 @@ fn an_honest_buyer_and_a_dishonest_seller() {
             trouble.happen(minute, world);
             if ignores.is_some_and(|from| minute == from) {
                 world.evm.ignored.insert(BUYER);
+            }
+            if rewrites == Some(minute) {
+                world.ombre.rewrite("seller");
             }
             if pays == Some(minute) && world.ombre.balance("seller") >= amount {
                 world.ombre.pay_now("seller", &seller.address, amount);

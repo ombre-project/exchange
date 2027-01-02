@@ -5,7 +5,7 @@
 //! The rules are written here in another way than in decide.rs: as what must never happen, and what must.
 
 use super::*;
-use crate::chain::Payment;
+use crate::chain::{InBlock, OmbreNode, Payment};
 use crate::record::Start;
 use swap_keys::*;
 
@@ -37,22 +37,25 @@ fn ages() -> Vec<u64> {
     ages
 }
 
-const OMB: [Option<OmbView>; 7] = {
-    const fn view(arrival: Arrival, empty: bool, in_a_block: bool) -> Option<OmbView> {
+const OMB: [Option<OmbView>; 9] = {
+    const fn view(arrival: Arrival, empty: bool, in_a_block: bool, in_time: bool) -> Option<OmbView> {
         Some(OmbView {
             arrival,
             empty,
             in_a_block,
+            in_time,
         })
     }
     [
         None,
-        view(Arrival::Missing, true, false),
-        view(Arrival::Missing, false, false),
-        view(Arrival::Missing, false, true),
-        view(Arrival::Pool, false, false),
-        view(Arrival::Block, false, true),
-        view(Arrival::Confirmed, false, true),
+        view(Arrival::Missing, true, false, true),
+        view(Arrival::Missing, true, false, false),
+        view(Arrival::Missing, false, false, true),
+        view(Arrival::Missing, false, true, true),
+        view(Arrival::Pool, false, false, true),
+        view(Arrival::Block, false, true, true),
+        view(Arrival::Confirmed, false, true, true),
+        view(Arrival::Final, false, true, true),
     ]
 };
 
@@ -355,7 +358,8 @@ fn the_buyer_follows_the_rules_in_every_situation() {
         let undecided = open || case.latest == EscrowState::Ready;
         let before_t1 = open && case.chain < T1;
         let known = case.record.revealed.is_some();
-        if known && (case.arrived(Arrival::Block) || case.arrived(Arrival::Confirmed)) {
+        let in_a_block = [Arrival::Block, Arrival::Confirmed, Arrival::Final];
+        if known && in_a_block.iter().any(|arrival| case.arrived(*arrival)) {
             assert!(matches!(decision, Next::Collect), "{what}");
             return;
         }
@@ -364,8 +368,9 @@ fn the_buyer_follows_the_rules_in_every_situation() {
         let time_for_refund = match case.omb.map(|omb| omb.arrival) {
             Some(Arrival::Missing) => case.now >= 6000,
             None | Some(Arrival::Pool) => case.now >= 4 * HOUR,
-            Some(Arrival::Block) => case.now >= 4 * HOUR && case.now < T1 - OUTAGE,
-            Some(Arrival::Confirmed) => false,
+            // Without a checkpoint, no number of confirmations is enough.
+            Some(Arrival::Block | Arrival::Confirmed) => case.now >= 4 * HOUR && case.now < T1 - OUTAGE,
+            Some(Arrival::Final) => false,
         };
         let worthless = case.omb.is_some_and(|omb| omb.empty);
         // Without enough ETH there, only a transaction that is signed already goes through Ethereum.
@@ -402,7 +407,7 @@ fn the_buyer_follows_the_rules_in_every_situation() {
             } => {
                 sent[1] += 1;
                 assert!(directly && before_t1 && !refunding && !case.passed(T2), "{what}");
-                assert!(confirming || case.arrived(Arrival::Confirmed), "{what}");
+                assert!(confirming || case.arrived(Arrival::Final), "{what}");
                 // It contains no secret, so it is never too late to try.
                 let possible = case.real <= T1 && way(Call::Ready);
                 assert_eq!(
@@ -448,7 +453,7 @@ fn the_buyer_follows_the_rules_in_every_situation() {
                 // Nothing that must be done may be forgotten.
                 assert!(!(undecided && case.passed(T2)), "{what}");
                 assert!(
-                    !(before_t1 && !refunding && case.arrived(Arrival::Confirmed)),
+                    !(before_t1 && !refunding && case.arrived(Arrival::Final)),
                     "{what}"
                 );
                 let last = if refunding { T1 } else { T1 - FORCED };
@@ -495,7 +500,8 @@ fn the_seller_follows_the_rules_in_every_situation() {
     let count = in_every_situation(&records, |case, decision, what| {
         let r = case.record;
         let known = r.revealed.is_some();
-        if known && (case.arrived(Arrival::Block) || case.arrived(Arrival::Confirmed)) {
+        let in_a_block = [Arrival::Block, Arrival::Confirmed, Arrival::Final];
+        if known && in_a_block.iter().any(|arrival| case.arrived(*arrival)) {
             assert!(matches!(decision, Next::Collect), "{what}");
             return;
         }
@@ -516,7 +522,7 @@ fn the_seller_follows_the_rules_in_every_situation() {
             && case.fixed == EscrowState::Open
             && case.now <= 5400
             && case.alive == Some(true)
-            && case.omb.is_some()
+            && case.omb.is_some_and(|omb| omb.in_time)
             && whole
             && !r.payment_out;
         let stuck = case.latest == EscrowState::Claimed && !known && !case.paid_out[0];
@@ -550,10 +556,8 @@ fn the_seller_follows_the_rules_in_every_situation() {
                 assert!(can_pay && r.payment.is_some(), "{what}");
             }
             Next::Save(Entry::Delivered) => {
-                assert!(
-                    r.payment_out && !r.delivered && case.arrived(Arrival::Confirmed),
-                    "{what}"
-                );
+                let confirmed = case.arrived(Arrival::Confirmed) || case.arrived(Arrival::Final);
+                assert!(r.payment_out && !r.delivered && confirmed, "{what}");
             }
             Next::Save(Entry::Revealed(_)) => {
                 assert!(
@@ -690,7 +694,8 @@ fn the_buyer_opens_the_escrow_only_in_time_and_with_enough_money() {
                     .iter()
                     .flat_map(|purse| [0, 5, 999, 1000, 1001].map(|a| (*purse, a)))
                 {
-                    for (omb, factory) in [(None, true), (OMB[1], true), (OMB[1], false)] {
+                    let nodes = [(None, true), (OMB[1], true), (OMB[2], true), (OMB[1], false)];
+                    for (omb, factory) in nodes {
                         let mut evm = EvmView {
                             eth,
                             asset: tokens,
@@ -703,7 +708,7 @@ fn the_buyer_opens_the_escrow_only_in_time_and_with_enough_money() {
                             format!("{asset:?}, begun {begun}, enough {enough}, {evm:?}, {clock}, {omb:?}");
                         let now = clock.max(evm.latest.time);
                         let over = evm.fixed.time > OPEN_BY || (!begun && now + 300 > OPEN_BY);
-                        let prepared = omb.is_some()
+                        let prepared = omb.is_some_and(|omb| omb.in_time)
                             && evm.alive == Some(true)
                             && clock.abs_diff(evm.latest.time) <= 600
                             && enough;
@@ -811,58 +816,46 @@ fn an_escrow_that_opened_too_late_gets_no_omb() {
 
 #[test]
 fn a_payment_is_judged_by_all_its_features() {
+    let at = |blocks_after| InBlock {
+        height: 100,
+        blocks_after,
+    };
     let good = Incoming {
         amount: 5000,
         unlock_time: 0,
         coinbase: false,
-        blocks_after: Some(20),
+        block: Some(at(20)),
     };
-    let view = |incoming: &[Incoming]| OmbView::new(incoming, 5000, 20);
-    let arrival = |incoming| view(&[incoming]).arrival;
-    assert_eq!(
-        view(&[]),
-        OmbView {
-            arrival: Arrival::Missing,
-            empty: true,
-            in_a_block: false
-        }
-    );
-    assert_eq!(
-        view(&[good]),
-        OmbView {
-            arrival: Arrival::Confirmed,
+    let view = |incoming: &[Incoming], fixed| OmbView::new(incoming, 5000, 20, fixed, true);
+    let nothing = OmbView {
+        arrival: Arrival::Missing,
+        empty: true,
+        in_a_block: false,
+        in_time: true,
+    };
+    assert_eq!(view(&[], Fixed::NoSigners), nothing);
+    for (block, fixed, arrival) in [
+        (None, Fixed::NoSigners, Arrival::Pool),
+        (Some(at(0)), Fixed::NoSigners, Arrival::Block),
+        (Some(at(19)), Fixed::NoSigners, Arrival::Block),
+        (Some(at(20)), Fixed::NoSigners, Arrival::Final),
+        // Even a final block needs the agreed confirmations.
+        (Some(at(19)), Fixed::UpTo(1000), Arrival::Block),
+        (Some(at(20)), Fixed::UpTo(99), Arrival::Confirmed),
+        (Some(at(20)), Fixed::UpTo(100), Arrival::Final),
+        (Some(at(20)), Fixed::UpTo(101), Arrival::Final),
+        (Some(at(u32::MAX)), Fixed::Unknown, Arrival::Confirmed),
+        (Some(at(19)), Fixed::Unknown, Arrival::Block),
+        (None, Fixed::Unknown, Arrival::Pool),
+    ] {
+        let expected = OmbView {
+            arrival,
             empty: false,
-            in_a_block: true
-        }
-    );
-    assert_eq!(
-        arrival(Incoming {
-            blocks_after: Some(19),
-            ..good
-        }),
-        Arrival::Block
-    );
-    assert_eq!(
-        arrival(Incoming {
-            blocks_after: Some(0),
-            ..good
-        }),
-        Arrival::Block
-    );
-    assert_eq!(
-        arrival(Incoming {
-            blocks_after: None,
-            ..good
-        }),
-        Arrival::Pool
-    );
-    assert!(
-        !view(&[Incoming {
-            blocks_after: None,
-            ..good
-        }])
-        .in_a_block
-    );
+            in_a_block: block.is_some(),
+            in_time: true,
+        };
+        assert_eq!(view(&[Incoming { block, ..good }], fixed), expected, "{fixed:?}");
+    }
     for wrong in [
         Incoming { amount: 4999, ..good },
         Incoming { amount: 5001, ..good },
@@ -875,21 +868,58 @@ fn a_payment_is_judged_by_all_its_features() {
             ..good
         },
     ] {
-        assert_eq!(
-            view(&[wrong]),
-            OmbView {
-                arrival: Arrival::Missing,
-                empty: false,
-                in_a_block: true
-            }
-        );
+        let useless = OmbView {
+            empty: false,
+            in_a_block: true,
+            ..nothing
+        };
+        assert_eq!(view(&[wrong], Fixed::NoSigners), useless);
         // Something else at the address does not disturb the right payment.
-        assert_eq!(view(&[wrong, good]).arrival, Arrival::Confirmed);
-        assert_eq!(view(&[good, wrong]).arrival, Arrival::Confirmed);
+        for both in [[wrong, good], [good, wrong]] {
+            assert_eq!(view(&both, Fixed::NoSigners).arrival, Arrival::Final);
+        }
     }
+    // If the agreed amount has come more than once, the first one counts.
     let young = Incoming {
-        blocks_after: Some(3),
+        block: Some(InBlock {
+            height: 117,
+            blocks_after: 3,
+        }),
         ..good
     };
-    assert_eq!(view(&[young, good, young]).arrival, Arrival::Confirmed);
+    assert_eq!(
+        view(&[young, good, young], Fixed::UpTo(100)).arrival,
+        Arrival::Final
+    );
+}
+
+#[test]
+fn the_signers_are_at_work_if_their_last_block_is_not_old() {
+    // A chain with 1000 blocks ends at height 999.
+    for (blocks, fixed, at_work) in [
+        (1000, Fixed::UpTo(968), false),
+        (1000, Fixed::UpTo(969), true),
+        (1000, Fixed::UpTo(999), true),
+        (1000, Fixed::Unknown, false),
+        (1000, Fixed::NoSigners, true),
+        (1, Fixed::UpTo(0), true),
+        (31, Fixed::UpTo(0), true),
+        (32, Fixed::UpTo(0), false),
+        (1, Fixed::Unknown, false),
+    ] {
+        assert_eq!(fixed.keeps_up(blocks), at_work, "{blocks} {fixed:?}");
+        // The user gets to see the same.
+        let node = OmbreNode {
+            nettype: "testnet".into(),
+            genesis: [0; 32],
+            height: blocks,
+            synchronized: true,
+        };
+        let shown = match fixed {
+            Fixed::UpTo(height) => node.is_settled(Some(height)),
+            Fixed::NoSigners => node.is_settled(None),
+            Fixed::Unknown => false,
+        };
+        assert_eq!(shown, at_work);
+    }
 }

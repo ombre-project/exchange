@@ -7,6 +7,7 @@ mod lab;
 
 use lab::evm::*;
 use lab::ombre::{Ombred, nobody, program};
+use lab::signers::{Algorand, Contract, Council, Proxy};
 use lab::world::{copy, template};
 use lab::{Relay, folder, free_port};
 use serde_json::json;
@@ -39,6 +40,11 @@ struct World {
 
 impl World {
     fn new(name: &str) -> Self {
+        Self::with_ombre(name, &[])
+    }
+
+    /// A world whose Ombre node has some options more.
+    fn with_ombre(name: &str, options: &[&str]) -> Self {
         let folder = folder(name);
         copy(template(), &folder);
         let more = ["--block-time", "1", "--slots-in-an-epoch", "1"];
@@ -48,7 +54,7 @@ impl World {
             relay: Relay::with_tls(arbitrum.rpc.clone()),
             arbitrum,
             ethereum: Anvil::start_with(inbox.ethereum, &folder, &more),
-            ombre: Ombred::start(&folder),
+            ombre: Ombred::start_with(&folder, options),
             folder,
         };
         // The contracts of others are where they are on the test networks.
@@ -84,15 +90,15 @@ impl World {
     fn prepare(&self, name: &str, more: &str) -> PathBuf {
         let folder = self.folder.join(name);
         std::fs::create_dir_all(&folder).unwrap();
-        let settings = format!(
-            "ombred-port = {}\nwallet-program = {}\nsource = {}\nsource = {}\nethereum-source = {}\n\
-             most-omb = 10\npause = 1\n{more}\n",
+        let mut settings = format!(
+            "ombred-port = {}\nwallet-program = {}\nmost-omb = 10\npause = 1\n{more}\n",
             self.ombre.port,
             program("ombre-wallet-rpc").display(),
-            self.arbitrum.rpc.url,
-            self.relay.url,
-            self.ethereum.rpc.url,
         );
+        if !more.contains("source = ") {
+            let (first, second, ethereum) = (&self.arbitrum.rpc.url, &self.relay.url, &self.ethereum.rpc.url);
+            settings += &format!("source = {first}\nsource = {second}\nethereum-source = {ethereum}\n");
+        }
         std::fs::write(folder.join("settings.txt"), settings).unwrap();
         std::fs::write(folder.join("password.txt"), format!("{PASSWORD}\n")).unwrap();
         folder
@@ -126,11 +132,17 @@ impl World {
 
     /// Lets Ombre make blocks until everybody has read a line with this text.
     fn goes_on_until(&self, text: &str, people: &mut [&mut Person]) {
+        self.goes_on_with(|| (), text, people);
+    }
+
+    /// The same, and something else happens after each block.
+    fn goes_on_with(&self, mut after_a_block: impl FnMut(), text: &str, people: &mut [&mut Person]) {
         let end = Instant::now() + Duration::from_secs(120);
         let mut waiting: Vec<_> = people.iter_mut().collect();
         while !waiting.is_empty() {
             assert!(Instant::now() < end, "nobody reads {text:?}");
             self.ombre.mine(1, &nobody());
+            after_a_block();
             waiting.retain_mut(|person| {
                 let mut found = false;
                 while let Some(line) = person.reads(Duration::from_millis(50)) {
@@ -185,9 +197,13 @@ struct Person {
 
 impl Person {
     fn start(name: &str, folder: &Path, more: &[&Path]) -> Self {
+        Self::start_on("--regtest", name, folder, more)
+    }
+
+    fn start_on(network: &str, name: &str, folder: &Path, more: &[&Path]) -> Self {
         let certificates = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swap-nodes/src/rpc/certificates");
         let mut process = Command::new(env!("CARGO_BIN_EXE_ombre-exchange"))
-            .args(["--regtest", "--folder"])
+            .args([network, "--folder"])
             .arg(folder)
             .arg("--password-file")
             .arg(folder.join("password.txt"))
@@ -519,6 +535,118 @@ fn a_payment_that_cannot_arrive_is_not_lost() {
     let tokens = |who| world.arbitrum.tokens(token, who);
     assert_eq!((tokens(seller.account), tokens(FRIEND)), (0, 5_000_000));
     world.goes_on_until("swap 1: done. 2 OMB are in your wallet", &mut [&mut buyer]);
+}
+
+#[test]
+#[ignore = "needs anvil, the compiled contracts and Ombre's programs"]
+fn a_swap_waits_for_the_signers_and_asks_through_a_proxy() {
+    let (mut council, algorand) = (Council::new(1, 4711), Algorand::new(true));
+    let list = council.list();
+    let world = World::with_ombre("signers", &["--test-signer-list", &list, "--checkpoint-signer"]);
+    world.deploy_factory();
+    // The buyer's servers are on other computers, and only a proxy leads there. One of them wants a key.
+    let proxy = Proxy::new();
+    let [first, second] = [(); 2].map(|()| Relay::far_away(world.arbitrum.rpc.clone()));
+    let ethereum = Relay::far_away(world.ethereum.rpc.clone());
+    let servers = format!(
+        "source = {}\nsource = {}\nethereum-source = {}\nalgorand-source = {} x-api-key: my-secret\nproxy = {}",
+        first.url, second.url, ethereum.url, algorand.url, proxy.port,
+    );
+    let port = free_port();
+    let offer = format!("test-signer-list = {list}\nlisten = {port}\noffer = sell 1 to 5 OMB at 2.5 USDC");
+    let mut seller = world.newcomer("seller", &offer);
+    let mut buyer = world.newcomer("buyer", &format!("test-signer-list = {list}\n{servers}"));
+    world.give_omb(&seller);
+    let mint = [word(&buyer.account), word(&10_000_000u128.to_be_bytes())];
+    world.arbitrum.send(asset("USDC"), "mint(address,uint256)", &mint);
+
+    // Nothing begins while the signers are away.
+    buyer.types("status");
+    buyer.waits_for(
+        "Ombre's signed checkpoints: your node has none yet. With the option --no-notary, it never gets any. Without \
+         them, no swap can begin",
+    );
+    buyer.types(&format!("offers 127.0.0.1:{port}"));
+    buyer.waits_for("1. sell 1 to 5 OMB at 2.5 USDC");
+    let take = |buyer: &mut Person| {
+        buyer.types("take 1 2");
+        buyer.waits_for("You buy 2 OMB for 5 USDC.");
+        buyer.types("yes");
+    };
+    take(&mut buyer);
+    buyer.waits_for("This does not work: the program has to wait for a signed checkpoint of Ombre.");
+    // They come back. But the contract says something else than the buyer's node.
+    let height = (world.ombre.height() - 6) / 5 * 5;
+    council.decide(&world.ombre, height);
+    let mut contract = Contract::of(&council);
+    contract.last.1 = [7; 32];
+    algorand.shows(&contract);
+    buyer.types("status");
+    let line = buyer.waits_for("Ombre's signed checkpoints: ");
+    assert!(
+        line.contains("does not confirm the checkpoint of your Ombre node"),
+        "{line}"
+    );
+    take(&mut buyer);
+    buyer.waits_for("This does not work: the program has to wait for a signed checkpoint of Ombre.");
+    algorand.shows(&Contract::of(&council));
+    std::thread::sleep(Duration::from_secs(5)); // until the program asks again
+    for person in [&mut buyer, &mut seller] {
+        person.types("status");
+        person.waits_for(&format!(
+            "Ombre's signed checkpoints: everything up to block {height} is final"
+        ));
+    }
+
+    // This time it works. The seller pays, and then the signers go away before the next block. However many blocks come,
+    // the buyer does not confirm the OMB.
+    take(&mut buyer);
+    seller.waits_for("swap 1: the OMB payment: ");
+    world.goes_on_until("waiting for a signed checkpoint of Ombre", &mut [&mut buyer]);
+    world.ombre.mine(40, &nobody());
+    buyer.types("status");
+    buyer.waits_for("That is too old: the signers are not at work, so no swap can begin");
+    buyer.types("swap 1");
+    buyer.waits_for("if the OMB are not final by then, the buyer takes the payment back from ");
+    let both = &mut [&mut buyer, &mut seller];
+    world.goes_on_with(|| council.work(&world.ombre, &algorand), ": done. ", both);
+    assert_eq!(world.arbitrum.tokens(asset("USDC"), seller.account), 5_000_000);
+
+    // Every server was asked through the proxy, by its name, and only one of them got the key.
+    let asked = proxy.asked.lock().unwrap().clone();
+    for url in [&first.url, &second.url, &ethereum.url, &algorand.url] {
+        let port = url.rsplit(':').next().unwrap().parse().unwrap();
+        assert!(asked.contains(&("example.com".into(), port)), "{url}");
+    }
+    let heads = algorand.asked.lock().unwrap().clone();
+    assert!(heads.iter().all(|head| head.contains("x-api-key: my-secret\r\n")));
+    let log = |name: &str| std::fs::read_to_string(world.folder.join(name).join("log.txt")).unwrap();
+    assert!(!log("buyer").contains("my-secret"));
+    // The seller has named no server for that.
+    let alone = "There is no `algorand-source` in the settings.";
+    assert!(log("seller").contains(alone) && !log("buyer").contains(alone));
+}
+
+#[test]
+#[ignore = "needs Ombre's programs"]
+fn on_the_test_network_the_program_knows_the_signers() {
+    let folder = folder("testnet");
+    let ombre = Ombred::start_network(&folder, &["--testnet"]);
+    // Nobody answers for the other networks. That does not matter here.
+    let (wallet, [a, b, c]) = (program("ombre-wallet-rpc"), [(); 3].map(|()| free_port()));
+    let settings = format!(
+        "ombred-port = {}\nwallet-program = {}\nmost-omb = 10\nsource = http://127.0.0.1:{a}\n\
+         source = http://127.0.0.1:{b}\nalgorand-source = http://127.0.0.1:{c}\n",
+        ombre.port,
+        wallet.display(),
+    );
+    std::fs::write(folder.join("settings.txt"), settings).unwrap();
+    std::fs::write(folder.join("password.txt"), PASSWORD).unwrap();
+    let mut person = Person::start_on("--testnet", "somebody", &folder, &[]);
+    person.waits_for("Press Enter");
+    person.types("");
+    person.waits_for("Ombre: your node has all 1 blocks");
+    person.waits_for("Ombre's signed checkpoints: your node has none yet.");
 }
 
 #[test]

@@ -74,9 +74,9 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub(crate) fn new(url: &str, chain_id: u64) -> Result<Self, NoAnswer> {
+    pub(crate) fn new(proxy: Option<u16>, url: &str, chain_id: u64) -> Result<Self, NoAnswer> {
         Ok(Self {
-            server: Server::new(url, "", None, TIMEOUT)?,
+            server: Server::through(proxy, url, "", None, TIMEOUT)?,
             chain_id,
             span: u64::MAX,
         })

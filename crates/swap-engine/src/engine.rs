@@ -5,7 +5,7 @@ use crate::chain::{
     Call, Chains, ErrandOrder, EscrowState, EthereumOrder, EthereumView, EvmView, NoAnswer, Order, Place,
     Sending, Signed, Snapshot, Watch,
 };
-use crate::decide::{self, Arrival, Deadlines, Next, OmbView, View, Waiting, turn};
+use crate::decide::{self, Arrival, Deadlines, Fixed, Next, OmbView, View, Waiting, turn};
 use crate::errand::{Errand, ErrandRecord, Task};
 use crate::journal::{Journal, JournalError, Line};
 use crate::profile::{ChainProfile, ETH, Limits};
@@ -446,7 +446,7 @@ impl Engine {
             .any(|record| match &record.agreed {
                 Some(agreed) if record.payment.is_some() && !record.delivered => {
                     let omb = look_at_omb(record, agreed, chains);
-                    !omb.is_some_and(|omb| matches!(omb.arrival, Arrival::Block | Arrival::Confirmed))
+                    !omb.is_some_and(|omb| omb.arrival >= Arrival::Block)
                 }
                 _ => false,
             })
@@ -784,9 +784,23 @@ fn watch<'a>(record: &'a Record, agreed: &'a Agreed) -> Watch<'a> {
 /// What this side's own node shows at the joint address, if the node can be trusted with that.
 fn look_at_omb(record: &Record, agreed: &Agreed, chains: &mut Chains<'_>) -> Option<OmbView> {
     let deal = &record.start.deal;
-    check_ombre(deal.network, chains)?;
+    let height = check_ombre(deal.network, chains)?;
+    // First the checkpoint, and then the wallet: what it shows then in one of these blocks is there for good. The other
+    // way round, Ombre could undo the payment in between, and make another block final.
+    let fixed = if record.needs_checkpoint() {
+        Fixed::ask(chains.ombre)
+    } else {
+        Fixed::Unknown
+    };
     let incoming = chains.ombre.incoming(&watch(record, agreed)).ok()?;
-    Some(OmbView::new(&incoming, deal.omb_amount, deal.omb_confirmations))
+    let (amount, confirmations) = (deal.omb_amount, deal.omb_confirmations);
+    Some(OmbView::new(
+        &incoming,
+        amount,
+        confirmations,
+        fixed,
+        fixed.keeps_up(height),
+    ))
 }
 
 /// The height of the user's own Ombre node, if it is on the right network and has all blocks.

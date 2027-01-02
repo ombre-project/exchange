@@ -1,0 +1,64 @@
+{
+ "id": 782320480,
+ "params": {
+  "creator": "MKJ3WLJG7DBFPDVGYKG2QY3QCESAB6NGCC3PYPKKZ2OFEAQYLHQI7FI23E",
+  "global-state": [
+   {
+    "key": "MA==",
+    "value": {
+     "bytes": "YpO7LSb4wleOpsKNqGNwESQA+aYQtvw9Ss6cUgIYWeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "type": 1,
+     "uint": 0
+    }
+   },
+   {
+    "key": "MQ==",
+    "value": {
+     "bytes": "9dukEHgYUmcjoytS4BhvI4R8E6t/jdy4uH7Q0D+d8p0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "type": 1,
+     "uint": 0
+    }
+   },
+   {
+    "key": "Mg==",
+    "value": {
+     "bytes": "Ox7222q1JegSBetYtB/MoaxAFouksj3lYu7tpkj9o48AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "type": 1,
+     "uint": 0
+    }
+   },
+   {
+    "key": "Mw==",
+    "value": {
+     "bytes": "lKGRXPgBcOR7M8hqEXjPR+VNttgJHIAD2MrPH3mWC9wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "type": 1,
+     "uint": 0
+    }
+   },
+   {
+    "key": "NA==",
+    "value": {
+     "bytes": "ojUZJSNZxeBnSCJyI7u0D8mB3fQ7CmoGDF8VIryBScIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "type": 1,
+     "uint": 0
+    }
+   },
+   {
+    "key": "bGF0ZXN0",
+    "value": {
+     "bytes": "AAAAAAAAAADUgs9/0oNZDkHaME5rXFOb4xRJpZ4cjc2/RCh+uH8KGwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+     "type": 1,
+     "uint": 0
+    }
+   }
+  ],
+  "global-state-schema": {
+   "num-byte-slice": 6,
+   "num-uint": 0
+  },
+  "local-state-schema": {
+   "num-byte-slice": 0,
+   "num-uint": 0
+  }
+ }
+}

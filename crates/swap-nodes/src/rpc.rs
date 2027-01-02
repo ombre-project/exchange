@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Requests to a server: JSON over HTTP, with the login that Ombre's programs ask for. To another computer, everything
-//! goes through TLS.
+//! goes through TLS, and through a proxy if the user wants that.
 
 use md5::{Digest as _, Md5};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use swap_engine::NoAnswer;
-use ureq::Agent;
-use ureq::http::{HeaderMap, Response, StatusCode, Uri};
+use ureq::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, Uri};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
+use ureq::{Agent, Proxy};
 use zeroize::Zeroizing;
 
 /// No answer of an honest server is longer than this.
@@ -70,6 +70,8 @@ pub(crate) struct Server {
     json_rpc: &'static str,
     agent: Agent,
     login: Option<Login>,
+    /// A header with a key that belongs to the user.
+    key: Option<(HeaderName, HeaderValue)>,
     /// What the server wants to have in the answer to its question for the login: `realm` and `nonce`. And how often
     /// this side has answered it.
     question: Option<(String, String, u32)>,
@@ -84,18 +86,31 @@ impl Server {
         login: Option<Login>,
         timeout: Duration,
     ) -> Result<Self, NoAnswer> {
-        Self::with_roots(url, json_rpc, login, timeout, system_roots)
+        Self::through(None, url, json_rpc, login, timeout)
+    }
+
+    /// The same for a server that this computer reaches through a SOCKS5 proxy, for example Tor. The proxy listens at
+    /// this port of this computer.
+    pub(crate) fn through(
+        proxy: Option<u16>,
+        url: &str,
+        json_rpc: &'static str,
+        login: Option<Login>,
+        timeout: Duration,
+    ) -> Result<Self, NoAnswer> {
+        Self::with_roots(proxy, url, json_rpc, login, timeout, system_roots)
     }
 
     /// Without TLS, this talks only to this computer. So nobody in the network can read or change anything.
     fn with_roots(
+        proxy: Option<u16>,
         url: &str,
         json_rpc: &'static str,
         login: Option<Login>,
         timeout: Duration,
         roots: impl FnOnce() -> Result<Vec<Certificate<'static>>, NoAnswer>,
     ) -> Result<Self, NoAnswer> {
-        let name = name(url).ok_or(NoAnswer(format!(
+        let mut name = name(url).ok_or(NoAnswer(format!(
             "{}: only https://HOST and http://127.0.0.1:PORT are possible",
             url.split('/').take(3).collect::<Vec<_>>().join("/")
         )))?;
@@ -114,15 +129,37 @@ impl Server {
                 .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
             config = config.https_only(true).tls_config(tls.build());
         }
+        // What is on this computer needs no proxy. For everything else, the proxy gets the name and finds the server, so
+        // nobody else gets to know the name. Tor may need a while for that.
+        let is_here = name
+            .split('/')
+            .nth(2)
+            .is_some_and(|host| host.split(':').next() == Some("127.0.0.1"));
+        if let Some(port) = proxy.filter(|_| !is_here) {
+            let proxy = Proxy::new(&format!("socks5h://127.0.0.1:{port}"));
+            let proxy = proxy.map_err(|error| NoAnswer(error.to_string()))?;
+            config = config.proxy(Some(proxy)).timeout_connect(None);
+            name = format!("{name} through the proxy at port {port}");
+        }
         Ok(Self {
             url: url.trim_end_matches('/').into(),
             name,
             json_rpc,
             agent: config.build().into(),
             login,
+            key: None,
             question: None,
             at_once: usize::MAX,
         })
+    }
+
+    /// Sends a key along with every request, in this header.
+    pub(crate) fn with_key(mut self, header: &str, key: &str) -> Result<Self, NoAnswer> {
+        let wrong = || self.error("this is no header for a key");
+        let header = header.parse().map_err(|_| wrong())?;
+        let key: HeaderValue = key.parse().map_err(|_| wrong())?;
+        self.key = Some((header, key));
+        Ok(self)
     }
 
     pub(crate) fn url(&self) -> &str {
@@ -134,7 +171,7 @@ impl Server {
         &self.name
     }
 
-    fn error(&self, what: impl core::fmt::Display) -> NoAnswer {
+    pub(crate) fn error(&self, what: impl core::fmt::Display) -> NoAnswer {
         NoAnswer(format!("{}: {what}", self.name))
     }
 
@@ -194,7 +231,7 @@ impl Server {
         if let Some(message) = answer["error"]["message"].as_str() {
             return Err(Failure::Refused {
                 code: answer["error"]["code"].as_i64().unwrap_or(0),
-                message: message.chars().filter(|c| !c.is_control()).take(300).collect(),
+                message: harmless(message),
                 server: self.name.clone(),
             });
         }
@@ -233,6 +270,25 @@ impl Server {
         }
     }
 
+    /// Asks for a path of the server, and gives the JSON that comes back.
+    pub(crate) fn get(&mut self, path: &str) -> Result<Value, NoAnswer> {
+        let mut request = self.agent.get(format!("{}{path}", self.url));
+        if let Some((header, key)) = &self.key {
+            request = request.header(header, key);
+        }
+        let mut answer = request.call().map_err(|error| self.error(error))?;
+        let text = self.read(&mut answer)?;
+        let json = serde_json::from_slice::<Value>(&text);
+        match (answer.status(), json) {
+            (StatusCode::OK, json) => json.map_err(|error| self.error(format!("no JSON: {error}"))),
+            (status, json) => {
+                let why = json.unwrap_or_default()["message"].as_str().map(harmless);
+                let why = why.map(|why| format!(": {why}")).unwrap_or_default();
+                Err(self.error(format!("HTTP status {status}{why}")))
+            }
+        }
+    }
+
     fn post_once(&mut self, path: &str, body: &str) -> Result<Response<ureq::Body>, NoAnswer> {
         let url = format!("{}{path}", self.url);
         let mut request = self.agent.post(&url).header("Content-Type", "application/json");
@@ -247,6 +303,11 @@ impl Server {
         let body = answer.body_mut().with_config().limit(LARGEST_ANSWER);
         body.read_to_vec().map_err(|error| self.error(error))
     }
+}
+
+/// A text from somebody else, without anything that could do something to a terminal.
+fn harmless(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
 /// The part of a URL that identifies the server, if this program may talk to it.
@@ -355,4 +416,4 @@ fn question(headers: &HeaderMap) -> Option<(String, String, u32)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

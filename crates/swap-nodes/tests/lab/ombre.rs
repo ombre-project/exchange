@@ -36,14 +36,16 @@ impl Ombred {
     }
 
     pub fn start_with(folder: &Path, more: &[&str]) -> Self {
+        let private = ["--regtest", "--keep-fakechain", "--fixed-difficulty", "1"];
+        Self::start_network(folder, &[&private, more].concat())
+    }
+
+    /// A node of any network. It connects to nobody.
+    pub fn start_network(folder: &Path, more: &[&str]) -> Self {
         let port = free_port();
         let (data, port_text) = (folder.join("ombred"), port.to_string());
         let mut arguments = vec![
-            "--regtest",
-            "--keep-fakechain",
             "--offline",
-            "--fixed-difficulty",
-            "1",
             "--data-dir",
             data.to_str().unwrap(),
             "--rpc-bind-ip",
@@ -107,6 +109,15 @@ impl Ombred {
         assert_eq!(answer["status"], "OK");
     }
 
+    /// Shows the node all blocks of another one from this height on, without the payments in them. The node decides
+    /// what it does with them.
+    pub fn sees(&self, other: &Self, from: u64) {
+        for height in from..other.height() {
+            let block = other.rpc.call("get_block", json!({"height": height}));
+            let _ = self.rpc.try_call("submit_block", json!([block["blob"]]));
+        }
+    }
+
     /// Lets the node forget all transactions that are in no block.
     pub fn forget(&self) {
         self.rpc.call("flush_txpool", json!({}));
@@ -123,6 +134,9 @@ impl Ombred {
             node_port: self.port,
             node_login: None,
             network: Network::Regtest,
+            signers: Vec::new(),
+            algorand: Vec::new(),
+            proxy: None,
             folder: self.folder.join(name),
             ports: 25000..=25999,
         }
@@ -130,12 +144,18 @@ impl Ombred {
 
     /// Somebody who uses this node, with a wallet. If there is none yet, it is made.
     pub fn user(&self, name: &str) -> OmbreNodes {
-        let mut nodes = OmbreNodes::start(self.settings(name)).unwrap();
-        if self.folder.join(name).join("own/wallets/wallet.keys").exists() {
-            nodes.open_wallet("wallet", "a password").unwrap();
-        } else {
-            nodes.create_wallet("wallet", "a password").unwrap();
-        }
-        nodes
+        user_with(self.settings(name))
     }
+}
+
+/// Somebody with these settings, and with a wallet.
+pub fn user_with(settings: OmbreSettings) -> OmbreNodes {
+    let has_wallet = settings.folder.join("own/wallets/wallet.keys").exists();
+    let mut nodes = OmbreNodes::start(settings).unwrap();
+    if has_wallet {
+        nodes.open_wallet("wallet", "a password").unwrap();
+    } else {
+        nodes.create_wallet("wallet", "a password").unwrap();
+    }
+    nodes
 }

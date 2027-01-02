@@ -56,9 +56,14 @@ struct Message {
 }
 
 impl Ethereum {
-    pub(crate) fn new(url: &str, payer: EvmAddress, inbox: Inbox) -> Result<Self, NoAnswer> {
+    pub(crate) fn new(
+        proxy: Option<u16>,
+        url: &str,
+        payer: EvmAddress,
+        inbox: Inbox,
+    ) -> Result<Self, NoAnswer> {
         Ok(Self {
-            source: Source::new(url, inbox.ethereum)?,
+            source: Source::new(proxy, url, inbox.ethereum)?,
             payer,
             inbox,
             clock: 0,

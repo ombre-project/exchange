@@ -6,7 +6,7 @@
 //! two chains. So nobody can disturb a swap with a message.
 
 use crate::chain::{Chains, NoAnswer, Place};
-use crate::decide::{Waiting, can_pay};
+use crate::decide::{Fixed, Waiting, can_pay};
 use crate::engine::{Engine, EngineError, check_ombre};
 use crate::message::{Body, Keys, Message, Trade, message_hash};
 use crate::profile::ETH;
@@ -14,7 +14,8 @@ use crate::record::{Entry, Outcome, Record, Start, SwapId};
 use core::fmt;
 use swap_keys::*;
 
-/// An OMB payment is looked for from this many blocks before the talk. That is far more than Ombre could rewrite.
+/// An OMB payment is looked for from this many blocks before the talk. Ombre's chain can become shorter, but never
+/// shorter than its last signed checkpoint. And no swap begins if that one has more than 30 blocks on top.
 const BLOCKS_BEFORE: u64 = 100;
 
 /// Why a swap does not come about. Nothing was paid.
@@ -511,6 +512,10 @@ impl Engine {
 
         let height = check_ombre(self.profile.network, chains);
         let height = height.ok_or(Refusal::NotPrepared(Waiting::OmbreNode))?;
+        // Otherwise the buyer would have to take the payment back in the end.
+        if !Fixed::ask(chains.ombre).keeps_up(height) {
+            return Err(Refusal::NotPrepared(Waiting::Checkpoint));
+        }
         if role == Role::Seller {
             // What is promised in other swaps must not be promised twice.
             let promised = self

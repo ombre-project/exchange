@@ -139,6 +139,8 @@ fn the_payments_are_those_of_section_10() {
         profile.name, profile.chain_id
     )));
     assert_eq!((profile.network, profile.factory), (Network::Mainnet, None));
+    // Ombre's mainnet has no signers yet.
+    assert!(profile.signers.is_empty());
 }
 
 #[test]
@@ -179,11 +181,17 @@ fn the_test_network_is_that_of_section_10() {
         assert_eq!(from_hex(&document[start..start + 42]), address, "{name}");
     }
     assert_eq!(test.network, Network::Testnet);
+    let signers = table("| Signer | Key |");
+    let keys: Vec<&str> = signers.iter().map(|row| row[1].trim_matches('`')).collect();
+    let app_id = document.split("the application `").nth(1).unwrap();
+    let app_id = &app_id[..app_id.find('`').unwrap()];
+    assert_eq!(test.signers, [format!("1:0:{app_id}:3:{}", keys.join(","))]);
     // The rules and all times are those of Arbitrum One.
     let same = ChainProfile {
         name: real.name,
         chain_id: real.chain_id,
         network: real.network,
+        signers: real.signers,
         factory: real.factory,
         inbox: real.inbox,
         assets: real.assets,
@@ -193,6 +201,7 @@ fn the_test_network_is_that_of_section_10() {
     // The private chains only have other numbers.
     let private = ChainProfile::PRIVATE;
     assert_eq!(private.network, Network::Regtest);
+    assert!(private.signers.is_empty());
     let numbers = (private.chain_id, private.inbox.unwrap().ethereum);
     assert_eq!(numbers, (31_337, 31_338));
     let mut inbox = private.inbox;
@@ -201,10 +210,29 @@ fn the_test_network_is_that_of_section_10() {
         name: test.name,
         chain_id: test.chain_id,
         network: test.network,
+        signers: test.signers,
         inbox,
         ..private
     };
     assert!(same == test && private.name != test.name);
+}
+
+#[test]
+fn the_signers_are_at_work_as_long_as_section_9_says() {
+    let document = DOCUMENT.split_whitespace().collect::<Vec<_>>().join(" ");
+    let most = document
+        .split("If the last checkpoint has more than ")
+        .nth(1)
+        .unwrap();
+    let most: u64 = most.split(' ').next().unwrap().parse().unwrap();
+    let node = OmbreNode {
+        nettype: "testnet".into(),
+        genesis: Network::Testnet.genesis(),
+        height: 1000,
+        synchronized: true,
+    };
+    // The last block has the height 999.
+    assert!(node.is_settled(Some(999 - most)) && !node.is_settled(Some(998 - most)));
 }
 
 /// A number with a comma in front of every three digits.

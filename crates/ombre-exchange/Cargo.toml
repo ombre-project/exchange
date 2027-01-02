@@ -20,6 +20,7 @@ zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 # For the tests with real nodes, which they share with swap-nodes
 [dev-dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 serde_json = "1.0"
 ureq = { version = "3.6", default-features = false }

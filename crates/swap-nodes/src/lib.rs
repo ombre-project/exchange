@@ -2,7 +2,9 @@
 //! Connects the swap engine to real nodes.
 
 mod abi;
+mod algorand;
 mod book;
+mod checkpoint;
 mod errand;
 mod ethereum;
 mod evm;

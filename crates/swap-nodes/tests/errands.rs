@@ -4,7 +4,7 @@
 mod lab;
 use lab::evm::*;
 use lab::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use swap_engine::*;
 use swap_keys::*;
 use swap_nodes::*;
@@ -156,6 +156,53 @@ fn errands_do_what_they_should() {
     );
     let there = bench.nodes.errand_worked(&there, &[[1; 32]]);
     assert_eq!(there, Ok(false), "there is only one source for Ethereum");
+}
+
+#[test]
+#[ignore = "needs anvil and the compiled contracts"]
+fn two_sources_must_say_whether_an_errand_has_worked() {
+    let bench = Bench::new("two-say");
+    let errand = bench.errand(Task::Create { code: Vec::new() });
+    let receipt = bench
+        .arbitrum
+        .transact(json!({"from": DEPLOYER, "to": hex(&HOME)}));
+    let hash: Word = from_hex(&receipt["transactionHash"]).try_into().unwrap();
+    // Three sources for the same chain. Two of them can lie.
+    let third = Relay::new(bench.arbitrum.rpc.clone());
+    let [one, two, honest] = [&bench.relay.url, &third.url, &bench.arbitrum.rpc.url];
+    let ask = |urls: &[&str]| {
+        let mut nodes = EvmNodes::new(*bench.nodes.profile(), urls, Accounts::default()).unwrap();
+        let answer = nodes.errand_worked(&errand, &[[1; 32], hash]);
+        answer.map_err(|error| assert!(error.0.contains("nobody tells"), "{error}"))
+    };
+    let says = |relay: &Relay, status: Value| {
+        relay.change(move |_, parameters, answer| {
+            if parameters[0] == hex(&hash) {
+                answer["result"]["status"] = status.clone();
+            }
+            true
+        });
+    };
+    assert_eq!(ask(&[one, two, honest]), Ok(true));
+    let (failed, in_no_block) = (json!("0x0"), Value::Null);
+    for lie in [&failed, &in_no_block] {
+        third.honest();
+        says(&bench.relay, lie.clone());
+        assert_eq!(ask(&[one, two, honest]), Ok(true), "two against one: {lie}");
+        assert_eq!(ask(&[one, honest]), Err(()), "one against one: {lie}");
+        assert_eq!(ask(&[honest, one]), Err(()), "in the other order: {lie}");
+        says(&third, lie.clone());
+        assert_eq!(
+            ask(&[one, honest, two]),
+            Ok(false),
+            "two lie in the same way: {lie}"
+        );
+    }
+    // Two say that it has not worked, but for different reasons. So one of them is wrong.
+    says(&bench.relay, failed);
+    assert_eq!(ask(&[one, two, honest]), Err(()));
+    third.change(|_, _, _| false);
+    assert_eq!(ask(&[one, two, honest]), Err(()));
 }
 
 #[test]

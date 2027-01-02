@@ -224,8 +224,8 @@ impl Program {
 
     /// What did not work at the last look at the nodes, even if there was an answer without it.
     fn problems_of_nodes(&self) -> Vec<String> {
-        let ombre = self.parts.ombre.problem().map(ToOwned::to_owned);
-        self.parts.evm.problems().iter().cloned().chain(ombre).collect()
+        let (evm, ombre) = (self.parts.evm.problems(), self.parts.ombre.problems());
+        evm.iter().chain(ombre).cloned().collect()
     }
 
     /// Brings the backup up to date. Without one, a swap in which something is paid goes on all the same, because

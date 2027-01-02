@@ -17,7 +17,7 @@ that runs on your own computer, not a trading website.
 In development. The program is for **test networks only**: Arbitrum Sepolia and Ombre's testnet, where nothing is worth
 anything. So far, all its tests have used private chains on one computer. It cannot swap real money yet. The contract
 that holds the payments is not on Arbitrum One, and swaps on Ombre's mainnet stay switched off until that network has
-launched.
+launched and somebody signs its checkpoints.
 
 ## How a swap works
 
@@ -26,8 +26,9 @@ launched.
    Nobody controls that contract, and it can only pay one of the two.
 3. The other one sends the OMB to a new Ombre address. Each side has half of its key, so neither can spend from it
    alone.
-4. After 20 Ombre blocks, about 20 minutes, the locked payment is released to the one who sent the OMB. Taking it
-   publishes the missing half of the key, and the OMB can be collected.
+4. After 20 Ombre blocks, about 20 minutes, and once Ombre's signers have made the OMB payment final, the locked payment
+   is released to the one who sent the OMB. Taking it publishes the missing half of the key, and the OMB can be
+   collected.
 5. If the OMB does not arrive, the one who locked the payment takes it back. Taking it back publishes the other half of
    the key, so any OMB that did arrive can be taken back too.
 
@@ -45,10 +46,13 @@ A swap takes about an hour when both sides are online. [docs/protocol.md](docs/p
   freeze stolen coins, in
   [April](https://forum.arbitrum.foundation/t/security-council-emergency-action-21-04-2026/30803) and
   [October](https://forum.arbitrum.foundation/t/security-council-emergency-action-30-10-2026/31625).
-- **A rewritten Ombre chain.** Waiting for 20 blocks makes it harder to undo an OMB payment. It does not make it
-  impossible. **While few people mine Ombre, somebody with rented computers can undo even more blocks.** Keep swaps
-  small until the network has grown.
-- **Curious eyes.** Everybody can see the amounts, addresses and times on Arbitrum One. Whoever pays with OMB also shows
+- **Ombre's signers.** While few people mine Ombre, somebody with rented computers can rewrite many of its blocks. So an
+  OMB payment counts only when Ombre's signers have signed [a checkpoint](docs/protocol.md#9-rules-for-the-program) that
+  covers it. After that, no Ombre node undoes it. But whoever has the keys of three signers can still cheat, and on the
+  testnet, one person runs all five today. If the signers stop working, no swap begins, and what is already paid goes
+  back to both sides.
+- **Curious eyes.** Everybody can see the amounts, addresses and times on Arbitrum One. The servers that you ask about
+  them also see where you are, unless you ask them through Tor (`proxy` in the settings). Whoever pays with OMB shows
   the other one the main address of the wallet and some of the coins in it. Use a separate wallet for swaps.
 - **Price changes.** The one who pays with ETH or a stablecoin can still back out for up to 30 hours. If you offer OMB
   for sale, everybody who accepts gets this choice for nothing.
@@ -56,7 +60,8 @@ A swap takes about an hour when both sides are online. [docs/protocol.md](docs/p
 ## Try it on the test networks
 
 You need a computer with Linux that can stay on for some hours, and an Ombre node on it: `ombred --testnet` from Ombre's
-commit 3.27 (`a52a68cac`) or later, with all blocks. The next section says what else you need to build the program.
+commit 3.27 (`a52a68cac`) or later, with all blocks, and without the option `--no-notary`. The next section says what
+else you need to build the program.
 
 1. Build it:
 
@@ -126,7 +131,7 @@ python3.15 tests/run-tests.py --ombre-bin ~/ombre/build/release/bin
 | `crates/swap-keys` | The library for keys, proofs and addresses |
 | `crates/swap-engine` | The engine: decides every step of a swap and writes the journal |
 | `crates/swap-engine/tests` | Its tests with simulated networks: outages, cheaters, and a kill at every moment |
-| `crates/swap-nodes` | The connection to Arbitrum One, Ethereum, and the user's own Ombre node and wallet |
+| `crates/swap-nodes` | The connection to Arbitrum One, Ethereum, Algorand, and the user's own Ombre node and wallet |
 | `crates/swap-nodes/tests` | Its tests with real nodes: whole swaps, sources that lie, and a kill at every transaction |
 | `crates/ombre-exchange` | The program: settings, commands, offers, the connection to other people, and the backup |
 | `crates/ombre-exchange/tests` | Its tests with whole programs that swap with each other |

@@ -353,6 +353,10 @@ impl Ombre for Node {
         })
     }
 
+    fn fixed(&mut self) -> Result<Option<u64>, NoAnswer> {
+        self.ombre(|ombre| ombre.last_fixed(&self.wallet))?
+    }
+
     fn new_address(&mut self) -> Result<String, NoAnswer> {
         self.ombre(|ombre| ombre.new_address(&self.wallet))
     }
@@ -386,7 +390,7 @@ impl Ombre for Node {
         assert_eq!(watch.joint.address(Network::Regtest), watch.address);
         let talked_at = watch.from_height + 100;
         assert!(self.world.borrow().talks.contains(&talked_at), "{talked_at}");
-        self.ombre(|ombre| ombre.incoming(watch.address))
+        self.ombre(|ombre| ombre.shown(watch.address))
     }
 
     fn make_payment(&mut self, address: &str, amount: u64) -> Result<Payment, NoAnswer> {

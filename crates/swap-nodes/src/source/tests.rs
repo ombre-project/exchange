@@ -57,7 +57,7 @@ fn source(answer: impl Fn(&Value) -> Value + Send + 'static) -> Source {
             (&stream).write_all(answer.as_bytes()).unwrap();
         }
     });
-    Source::new(&url, 1).unwrap()
+    Source::new(None, &url, 1).unwrap()
 }
 
 /// A source for a chain whose blocks have these times. It knows only headers, and counts how many it has shown.

@@ -4,6 +4,7 @@
 
 use super::evm::*;
 use super::ombre::*;
+use super::signers::*;
 use super::*;
 use std::sync::OnceLock;
 use swap_engine::*;
@@ -29,6 +30,10 @@ pub struct World {
     pub stopped: bool,
     /// How many messages of the inbox on Ethereum have arrived on Arbitrum.
     taken: u64,
+    /// The signers of Ombre's checkpoints, if there are any, and who shows their contract.
+    pub council: Option<(Council, Algorand)>,
+    /// Whether the signers are at work.
+    pub at_work: bool,
 }
 
 /// One of the two people: the engine with its journal, the nodes and the wallets.
@@ -79,10 +84,26 @@ pub fn copy(from: &Path, to: &Path) {
 }
 
 impl World {
+    /// A world in which Ombre has no signers.
     pub fn new(name: &str) -> Self {
         let folder = folder(name);
         copy(template(), &folder);
         let ombre = Ombred::start(&folder);
+        Self::around(ombre, None)
+    }
+
+    pub fn with_signers(name: &str) -> Self {
+        let (folder, council) = (folder(name), Council::new(1, 4711));
+        copy(template(), &folder);
+        let more = ["--test-signer-list", &council.list(), "--checkpoint-signer"];
+        let ombre = Ombred::start_with(&folder, &more);
+        let mut world = Self::around(ombre, Some((council, Algorand::new(false))));
+        world.decide();
+        world
+    }
+
+    fn around(ombre: Ombred, council: Option<(Council, Algorand)>) -> Self {
+        let folder = ombre.folder.clone();
         let arbitrum = Anvil::start(ARBITRUM_ONE, &folder);
         let ethereum = Anvil::start(1, &folder);
         let (mut profile, token) = deploy(&arbitrum);
@@ -100,6 +121,8 @@ impl World {
             time,
             stopped: false,
             taken: 0,
+            council,
+            at_work: true,
         }
     }
 
@@ -126,6 +149,8 @@ impl World {
             "sources": relays.each_ref().map(|relay| &relay.url),
             "ethereum": ethereum.url,
             "ombre": self.ombre.port,
+            "signers": self.council.iter().map(|(council, _)| council.list()).collect::<Vec<_>>(),
+            "algorand": self.council.iter().map(|(_, algorand)| &algorand.url).collect::<Vec<_>>(),
             "factory": hex(&self.profile.factory.unwrap()),
             "token": hex(&self.token),
             "inbox": [hex(&inbox.inbox), hex(&inbox.bridge), hex(&inbox.sequencer_inbox)],
@@ -153,6 +178,15 @@ impl World {
             self.arbitrum.mine_many(count, begin + MINUTE, MINUTE);
         }
         self.ombre.mine(if count > 5 { 2 } else { count }, &nobody());
+        self.decide();
+    }
+
+    fn decide(&mut self) {
+        if let Some((council, algorand)) = &mut self.council
+            && self.at_work
+        {
+            council.work(&self.ombre, algorand);
+        }
     }
 
     /// Does on Arbitrum what was forced on Ethereum. While Arbitrum works, it takes everything out by itself.
@@ -198,11 +232,18 @@ impl Party {
         let evm = evm
             .through_ethereum(config["ethereum"].as_str().unwrap(), payer)
             .unwrap();
+        let texts = |name: &str| {
+            let texts = config[name].as_array().into_iter().flatten();
+            texts.map(|text| text.as_str().unwrap().to_owned()).collect()
+        };
         let mut ombre = OmbreNodes::start(OmbreSettings {
             wallet_program: program("ombre-wallet-rpc"),
             node_port: config["ombre"].as_u64().unwrap() as u16,
             node_login: None,
             network: Network::Regtest,
+            signers: texts("signers"),
+            algorand: texts("algorand"),
+            proxy: None,
             folder: folder.clone(),
             ports: 25000..=25999,
         })

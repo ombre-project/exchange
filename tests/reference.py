@@ -7,13 +7,13 @@
 #
 # A second implementation of what crates/swap-keys does, written from docs/protocol.md in plain Python: curve points,
 # hashes, deals, proofs and addresses, of the messages of crates/swap-engine, of the transactions that crates/swap-nodes
-# signs, and of the offers and the backup of crates/ombre-exchange. It shares no code with the Rust libraries. It is
-# slow, and it does not protect secrets, so it is only for tests.
+# signs and of the checkpoints that it checks, and of the offers and the backup of crates/ombre-exchange. It shares no
+# code with the Rust libraries. It is slow, and it does not protect secrets, so it is only for tests.
 #
 # Three implementations check the same file, tests/vectors.txt:
 #   - this script computes the values in the file again and compares them;
-#   - crates/swap-keys/tests/vectors.rs, crates/swap-engine/tests/document.rs, crates/swap-nodes/tests/transactions.rs
-#     and crates/ombre-exchange/src/vectors.rs do the same with the Rust libraries;
+#   - crates/swap-keys/tests/vectors.rs, crates/swap-engine/tests/document.rs, crates/swap-nodes/tests/transactions.rs,
+#     crates/swap-nodes/src/checkpoint.rs and crates/ombre-exchange/src/vectors.rs do the same with the Rust libraries;
 #   - the tests in contracts/test do it with the escrow contract, as far as the contract needs them.
 # The script also checks the addresses in docs/protocol.md, whose capital letters are a checksum (EIP-55).
 #
@@ -312,6 +312,80 @@ def through_ethereum(raw: bytes) -> bytes:
     return (keccak256(b"sendL2Message(bytes)")[:4] + word(32) + word(len(message)) + message
             + bytes(-len(message) % 32))
 
+# ------------------------------------------------------------------ Ombre's signed checkpoints (section 9, rule 23)
+def ed25519(seed: bytes) -> tuple[int, bytes, bytes]:
+    """The secret number, the second secret and the public key of a seed (RFC 8032, section 5.1.5)"""
+    digest = hashlib.sha512(seed).digest()
+    secret = int.from_bytes(digest[:32], "little") & 2**254 - 8 | 2**254
+    return secret, digest[32:], encode(multiply(secret, BASE))
+
+def sha512_number(*data: bytes) -> int:
+    return int.from_bytes(hashlib.sha512(b"".join(data)).digest(), "little") % L
+
+def sign(seed: bytes, message: bytes) -> bytes:
+    secret, second, key = ed25519(seed)
+    nonce = sha512_number(second, message)
+    r = encode(multiply(nonce, BASE))
+    return r + ((nonce + sha512_number(r, key, message) * secret) % L).to_bytes(32, "little")
+
+def signature_is_valid(key: bytes, message: bytes, signature: bytes) -> bool:
+    """As Ombre's nodes judge it: by RFC 8032 without the cofactor, and both points must be usable public keys."""
+    r, s, point = signature[:32], int.from_bytes(signature[32:], "little"), decode(key)
+    if point is None or decode(r) is None or s >= L:
+        return False
+    return encode(add(multiply(s, BASE), negate(multiply(sha512_number(r, key, message), point)))) == r
+
+def signer_list(text: str) -> tuple[int, int, int, int, list[tuple[bytes, bool]]] | None:
+    """Reads a list of signers as Ombre writes it: number, first height, contract, threshold, and for each signer the
+    key and whether there is no bond. None: something is wrong with it."""
+    *numbers, signers = text.split(":")
+    if len(numbers) not in (4, 5) or not all(number.isdecimal() for number in numbers):
+        return None
+    with_bonds, found = len(numbers) == 5, []
+    for signer in signers.split(","):
+        key, *more = signer.split("/")
+        exempt = more == (["exempt"] if with_bonds else [])
+        if not re.fullmatch("[0-9a-f]{64}", key) or not exempt and not (with_bonds and len(more) == 2):
+            return None
+        found.append((bytes.fromhex(key), exempt))
+    number, first_height, contract, threshold = map(int, numbers[:4])
+    good = (number < 256 and threshold > 0 and len(dict(found)) == len(found) and all(decode(key) for key, _ in found)
+            and sum(exempt for _, exempt in found) >= max(threshold, 2)
+            and (not with_bonds or int(numbers[4]) > 0 and len(found) <= 8))
+    return (number, first_height, contract, threshold, found) if good else None
+
+def signer_lists(texts: list[str]) -> list | None:
+    """All lists of a network. Each one takes the place of the one before."""
+    lists = [signer_list(text) for text in texts]
+    if None in lists or any(a[0] >= b[0] or a[1] >= b[1] for a, b in zip(lists, lists[1:])):
+        return None
+    return lists
+
+def checkpoint_body(number: int, network: int, block: tuple[int, bytes], before: tuple[int, bytes]) -> bytes:
+    """The part of a checkpoint that is signed"""
+    return b"OMBRNOT1" + bytes([number, network]) + b"".join(
+        height.to_bytes(8, "little") + block_hash for height, block_hash in (block, before))
+
+def checkpoint(network: int, lists: list, record: bytes, counting: list[int]) -> tuple[int, bytes, int] | None:
+    """The height, the hash and the contract of a checkpoint that enough signers have signed, or None. `counting` are
+    the signers with a bond whose signatures count for this block, as the user's own node says."""
+    body, parts = record[:90], [record[at:at + 65] for at in range(91, len(record), 65)]
+    numbers = [part[0] for part in parts]
+    if (len(record) < 91 or body[:8] != b"OMBRNOT1" or len(record) != 91 + 65 * record[90]
+            or numbers != sorted(set(numbers))):
+        return None
+    height, before = struct.unpack_from("<Q32xQ", body, 10)
+    in_force = [one for one in lists if one[1] <= height][-1:]
+    if before >= height or body[9] != network or [body[8]] != [one[0] for one in in_force]:
+        return None
+    _, _, contract, threshold, signers = in_force[0]
+    good = [number for number, part in zip(numbers, parts)
+            if number < len(signers) and signature_is_valid(signers[number][0], body, part[1:])
+            and (signers[number][1] or number in counting)]
+    if len(good) < threshold or sum(signers[number][1] for number in good) < 2:
+        return None
+    return height, body[18:50], contract
+
 # ------------------------------------------------------------------ The program: offers, keys and backup
 def offers(chain_id: int, *offers: tuple[int, bytes, int, int, int, int]) -> bytes:
     """The list of offers (section 7). An offer is what its maker does (1: buy, 2: sell), the asset, the price of one
@@ -414,6 +488,11 @@ HEADER = """\
 #               <hash> <bytes>: for the escrow of this deal. A call can have details: approve:<amount>,
 #               open:<first time>:<last time>, payoutTo:<address>. `inbox:<address>` puts the transaction of the line
 #               before into this inbox on Ethereum, and offers a tip of a twentieth of the highest fee.
+#   signers <name> <number of the network in a checkpoint> <list> ...: who signs the checkpoints of an Ombre network
+#   bad-signers <reason> <list> ...
+#   checkpoint <name of the signers> <signers with a bond whose signatures count, or -> <record> <height> <hash>
+#              <contract>
+#   bad-checkpoint <name of the signers> <signers with a bond whose signatures count, or -> <record> <reason>
 #   offers <chain ID> <bytes>: sell 1 to 40 OMB at 0.05 USDC, and
 #          buy 2.5 to 1000 OMB at 0.00001 ETH with 60 confirmations
 #   account <secret spend key of the wallet> <number> <secret key of the account> <its address>
@@ -465,6 +544,122 @@ def small_order_points() -> list[tuple[int, int]]:
         y += 1
     generator = multiply(L, (x, y))
     return [multiply(i, generator) for i in range(8)]
+
+def checkpoint_lines(outsider: tuple[str, str]) -> list[str]:
+    """Signers, and checkpoints that enough of them have signed or not. The seeds of their keys are one byte, 32 times,
+    as in Ombre's own tests. `outsider` are the address and the proof of a signer with a bond. Nobody checks these two
+    here, because the user's own node does that."""
+    seeds = [bytes([i + 1]) * 32 for i in range(10)]
+    keys = [ed25519(seed)[2].hex() for seed in seeds]
+    free, bound = [f"{key}/exempt" for key in keys], [f"{key}/{'/'.join(outsider)}" for key in keys]
+    def plain(signers: list[str], start: str = "1:0:4711", threshold: int = 3) -> str:
+        return f"{start}:{threshold}:{','.join(signers)}"
+    def bonds(signers: list[str], bond: int = 5_000_000) -> str:
+        return f"7:500:4713:3:{bond}:{','.join(signers)}"
+    networks = {
+        "testnet": (1, ["1:0:782320480:3:6293bb2d26f8c2578ea6c28da86370112400f9a610b6fc3d4ace9c52021859e0,"
+                        "f5dba4107818526723a32b52e0186f23847c13ab7f8ddcb8b87ed0d03f9df29d,"
+                        "3b1ef6db6ab525e81205eb58b41fcca1ac40168ba4b23de562eeeda648fda38f,"
+                        "94a1915cf80170e47b33c86a1178cf47e54db6d8091c8003d8cacf1f79960bdc,"
+                        "a23519252359c5e06748227223bbb40fc981ddf43b0a6a060c5f1522bc8149c2"]),
+        "two-lists": (3, [plain(keys[:5]), plain(keys[5:], "2:1000:4712")]),
+        "bonds": (0, [bonds(free[:3] + bound[3:5])]),
+    }
+    lines = [f"signers {name} {number} {' '.join(lists)}" for name, (number, lists) in networks.items()]
+
+    small = small_order_points()[4]
+    for reason, *lists in (
+            ("nothing", ":"),
+            ("no-number", plain(keys[:5], ":0:4711")),
+            ("no-contract", plain(keys[:5], "1:0")),
+            ("number-256", plain(keys[:5], "256:0:4711")),
+            ("no-threshold", plain(keys[:5], threshold=0)),
+            ("three-of-two", plain(keys[:2])),
+            ("one-of-one", plain(keys[:1], threshold=1)),
+            ("the-same-key-twice", plain([*keys[:4], keys[1]])),
+            ("half-a-key", plain(keys[:5])[:-2]),
+            ("no-key", plain([*keys[:4], ""])),
+            ("not-on-the-curve", plain([*keys[:4], "02" + "00" * 31])),
+            ("a-point-of-small-order", plain([*keys[:4], encode(small).hex()])),
+            ("exempt-without-bonds", plain(free[:5])),
+            ("a-proof-without-bonds", plain([*keys[:4], bound[4]])),
+            ("a-bond-of-0", bonds(free[:3] + bound[3:5], 0)),
+            ("neither-exempt-nor-a-proof", bonds([*free[:3], keys[3], bound[4]])),
+            ("an-address-without-a-proof", bonds([*free[:3], f"{keys[3]}/{outsider[0]}"])),
+            ("more-than-a-proof", bonds([*free[:3], f"{bound[3]}/x"])),
+            ("two-without-a-bond", bonds(free[:2] + bound[2:5])),
+            ("nine-with-bonds", bonds(free[:7] + bound[7:9])),
+            ("the-same-number", plain(keys[:5]), plain(keys[5:], "1:1000:4712")),
+            ("the-same-height", plain(keys[:5]), plain(keys[5:], "2:0:4712"))):
+        lines.append(f"bad-signers {reason} {' '.join(lists)}")
+
+    def body(number: int, network: int, height: int, step: int = 5) -> bytes:
+        return checkpoint_body(number, network, *((n, keccak256(b"block" + word(n))) for n in (height, height - step)))
+    def part(signer: int, signed: bytes, first_key: int = 0) -> bytes:
+        return bytes([signer]) + sign(seeds[first_key + signer], signed)
+    def record(signed: bytes, *parts: bytes) -> bytes:
+        return signed + bytes([len(parts)]) + b"".join(parts)
+    def signed_by(signers: tuple[int, ...], signed: bytes, first_key: int = 0) -> bytes:
+        return record(signed, *(part(signer, signed, first_key) for signer in signers))
+    def add_line(name: str, counting: str, data: bytes, reason: str = "") -> None:
+        number, lists = networks[name]
+        found = checkpoint(number, signer_lists(lists), data, [int(i) for i in counting if i != "-"])
+        end = reason or f"{found[0]} {found[1].hex()} {found[2]}"
+        lines.append(f"{'bad-' if reason else ''}checkpoint {name} {counting} {data.hex()} {end}")
+
+    first, second = body(1, 3, 995), body(2, 3, 1000)
+    a, b, c, d = (part(signer, first) for signer in range(4))
+    broken = b[:9] + bytes([b[9] ^ 1]) + b[10:]
+    good = record(first, a, b, c)
+    for data in (good, signed_by((1, 3, 4), first), signed_by((0, 1, 2, 3, 4), first), record(first, a, broken, c, d),
+                 signed_by((0, 2, 4), second, 5), signed_by((0, 1, 2), body(1, 3, 5))):
+        add_line("two-lists", "-", data)
+
+    # Three signatures that only the owner of key 2 can make, and that other programs might take. Ombre's nodes do not.
+    secret, second_secret, key = ed25519(seeds[2])
+    nonce, identity = sha512_number(second_secret, first), encode(IDENTITY)
+    shifted = encode(add(multiply(nonce, BASE), small))
+    def by_hand(r: bytes, s: int) -> bytes:
+        return b"\2" + r + s.to_bytes(32, "little")
+    for reason, data in (
+            ("one-byte", first[:1]),
+            ("only-the-body", first),
+            ("no-signature", record(first)),
+            ("two-signatures", record(first, a, b)),
+            ("two-and-a-broken-one", record(first, a, broken, c)),
+            ("the-same-signer-twice", record(first, a, b, b)),
+            ("not-in-order", record(first, b, a, c)),
+            ("no-such-signer", record(first, a, b, b"\5" + c[1:])),
+            ("the-signature-of-another-one", record(first, a, b, b"\3" + c[1:])),
+            ("a-byte-more", good + b"\0"),
+            ("a-byte-less", good[:-1]),
+            ("more-signatures-than-it-says", first + b"\2" + a + b + c),
+            ("fewer-signatures-than-it-says", first + b"\4" + a + b + c),
+            ("another-mark", b"X" + good[1:]),
+            ("another-block", good[:20] + bytes([good[20] ^ 1]) + good[21:]),
+            ("another-network", signed_by((0, 1, 2), body(1, 0, 995))),
+            ("the-next-list-too-early", signed_by((0, 1, 2), body(2, 3, 995), 5)),
+            ("the-old-list-too-late", signed_by((0, 1, 2), body(1, 3, 1000))),
+            ("the-keys-of-the-next-list", signed_by((0, 1, 2), first, 5)),
+            ("not-above-the-one-before", signed_by((0, 1, 2), body(1, 3, 995, 0))),
+            ("s-plus-L", record(first, a, b, by_hand(c[1:33], int.from_bytes(c[33:], "little") + L))),
+            ("R-is-the-identity", record(first, a, b, by_hand(
+                identity, sha512_number(identity, key, first) * secret % L))),
+            ("R-plus-small-order", record(first, a, b, by_hand(
+                shifted, (nonce + sha512_number(shifted, key, first) * secret) % L)))):
+        add_line("two-lists", "-", data, reason)
+
+    block = body(7, 0, 500)
+    for counting, signers in (("-", (0, 1, 2)), ("-", (0, 1, 2, 3, 4)), ("3", (0, 1, 3)), ("4", (1, 2, 3, 4)),
+                              ("34", (0, 2, 3, 4))):
+        add_line("bonds", counting, signed_by(signers, block))
+    for counting, signers, reason in (
+            ("-", (0, 1, 3), "nobody-says-that-3-counts"), ("4", (0, 1, 3), "only-4-counts"),
+            ("34", (0, 3, 4), "one-without-a-bond"), ("34", (3, 4), "nobody-without-a-bond"),
+            ("34", (0, 1), "two-signatures")):
+        add_line("bonds", counting, signed_by(signers, block), reason)
+    add_line("bonds", "-", signed_by((0, 1, 2), body(7, 0, 499)), "before-the-first-height")
+    return lines
 
 def vector_lines(long_series: list[str]) -> list[str]:
     lines = []
@@ -598,6 +793,8 @@ def vector_lines(long_series: list[str]) -> list[str]:
             lines.append(f"transaction {name} {what} {word(key).hex()} {account(key).hex()} {nonce} {fee} {gas} "
                          f"{keccak256(raw).hex()} {raw.hex()}")
 
+    lines += checkpoint_lines(reserve)
+
     usdc, omb = bytes.fromhex("75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"), 10**9   # on Arbitrum Sepolia
     listed = offers(421_614, (2, usdc, 5 * 10**16, omb, 40 * omb, 20),
                     (1, bytes(20), 10**13, 5 * omb // 2, 1000 * omb, 60))
@@ -634,6 +831,10 @@ def check_self() -> int:
         ("%064x%064x" % ecdsa(1, hashlib.sha256(b"Satoshi Nakamoto").digest())[:2],
          "934b1ea10a4b3c1757e2b0c017d0b6143ce3c9a7e6a4a49860d7a6ab210ee3d8"
          "2442ce9d2b916064108014783e923ec36b49743e2ffa1c4496f01a512aafd9e5"),
+        # RFC 8032, section 7.1, test 2
+        (sign(bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"), b"\x72").hex(),
+         "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+         "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
         # RFC 8439, section 2.8.2
         (seal(bytes(range(0x80, 0xA0)), bytes.fromhex("070000004041424344454647"),
               b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
@@ -661,6 +862,7 @@ def check_vectors(everything: bool) -> int:
     if not everything:
         lines = [line for line in lines if " ".join(line) not in known]
     ids = {line[1]: bytes.fromhex(line[-1]) for line in lines if line[0] == "deal"}
+    signers = {line[1]: (int(line[2]), signer_lists(line[3:])) for line in lines if line[0] == "signers"}
     for kind, *fields in lines:
         match kind:
             case "bad-secret":
@@ -673,6 +875,13 @@ def check_vectors(everything: bool) -> int:
                 wrong = valid != (kind == "proof")
             case "share":
                 wrong = decode(bytes.fromhex(fields[1])) is None
+            case "signers" | "bad-signers":
+                wrong = (signer_lists(fields[2 if kind == "signers" else 1:]) is None) != (kind == "bad-signers")
+            case "checkpoint" | "bad-checkpoint":
+                name, counting, record, *found = fields
+                enough = checkpoint(*signers[name], bytes.fromhex(record), [int(i) for i in counting if i != "-"])
+                right = (int(found[0]), bytes.fromhex(found[1]), int(found[2])) if kind == "checkpoint" else None
+                wrong = enough != right
             case _:
                 wrong = False
         if wrong:

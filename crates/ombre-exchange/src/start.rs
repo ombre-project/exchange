@@ -78,11 +78,22 @@ pub fn start(options: &Options) -> Result<Option<Program>, String> {
         }
     };
 
+    let signers = profile.signers.iter().map(ToString::to_string);
+    let signers: Vec<String> = signers.chain(settings.test_signers.clone()).collect();
+    if !signers.is_empty() && settings.algorand_sources.is_empty() {
+        terminal.say(
+            "There is no `algorand-source` in the settings. So for Ombre's checkpoints, the program relies on the \
+             signatures alone.",
+        );
+    }
     let mut ombre = OmbreNodes::start(OmbreSettings {
         wallet_program: at_home(&settings.wallet_program),
         node_port: settings.ombred_port,
         node_login: settings.ombred_login.take(),
         network: profile.network,
+        signers,
+        algorand: settings.algorand_sources.clone(),
+        proxy: settings.proxy,
         folder: wallets.clone(),
         ports: 26_000..=26_999,
     })
@@ -166,7 +177,8 @@ pub fn start(options: &Options) -> Result<Option<Program>, String> {
     let accounts: Option<Vec<_>> = accounts.collect();
     let accounts = accounts.ok_or("the wallet gives no keys for the accounts")?;
     let sources: Vec<&str> = settings.sources.iter().map(String::as_str).collect();
-    let mut evm = EvmNodes::new(profile, &sources, keys).map_err(|error| error.0)?;
+    let evm = EvmNodes::through_proxy(settings.proxy, profile, &sources, keys);
+    let mut evm = evm.map_err(|error| error.0)?;
     match &settings.ethereum_source {
         Some(source) => evm = evm.through_ethereum(source, accounts[0]).map_err(|error| error.0)?,
         None => terminal.say(&format!(

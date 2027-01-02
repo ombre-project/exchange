@@ -121,28 +121,27 @@ pub(crate) fn transaction(nodes: &mut EvmNodes, order: &ErrandOrder<'_>) -> Resu
     })
 }
 
-/// Whether one of these transactions is in a block and has worked. If the sources know none of them, another program
-/// has used the account. One source alone cannot say that, because it may only be behind.
+/// Whether one of these transactions is in a block and has worked. If none of them is in one, another program has used
+/// the account. On the chain of the swaps, two sources must say the same: one alone may be behind, or lie.
 pub(crate) fn worked(nodes: &mut EvmNodes, errand: &Errand, transactions: &[Word]) -> Result<bool, NoAnswer> {
     let (sources, needed): (Vec<&mut Source>, _) = if errand.on_ethereum {
         (vec![nodes.ethereum()?.source()], 1)
     } else {
         (nodes.sources().iter_mut().collect(), 2)
     };
-    let mut without = 0;
+    let mut answers = Vec::new();
     for source in sources {
         if let Ok(receipts) = source.receipts(transactions) {
-            let mut results = receipts
+            let status = receipts
                 .iter()
-                .filter_map(|receipt| abi::quantity(&receipt["status"]));
-            match results.next() {
-                Some(status) => return Ok(status == 1),
-                None => without += 1,
+                .find_map(|receipt| abi::quantity(&receipt["status"]));
+            answers.push(status);
+            if answers.iter().filter(|other| **other == status).count() >= needed {
+                return Ok(status == Some(1));
             }
         }
     }
-    if without < needed {
-        return Err(NoAnswer("nobody tells what has become of the transaction".into()));
-    }
-    Ok(false)
+    Err(NoAnswer(
+        "nobody tells for certain what has become of the transaction".into(),
+    ))
 }

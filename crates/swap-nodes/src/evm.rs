@@ -24,6 +24,7 @@ const NODE_INTERFACE: EvmAddress = *b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xc8
 /// The EVM chain of a swap, and Ethereum if there is a way into the chain through it.
 pub struct EvmNodes {
     profile: ChainProfile,
+    proxy: Option<u16>,
     sources: Vec<Source>,
     ethereum: Option<Ethereum>,
     accounts: Accounts,
@@ -72,7 +73,19 @@ impl PartialEq for Estimate {
 impl EvmNodes {
     /// Connects to a chain through these sources. There must be two different ones, and three are better.
     pub fn new(profile: ChainProfile, sources: &[&str], accounts: Accounts) -> Result<Self, NoAnswer> {
-        let all = sources.iter().map(|url| Source::new(url, profile.chain_id));
+        Self::through_proxy(None, profile, sources, accounts)
+    }
+
+    /// The same, but all sources on other computers are asked through the SOCKS5 proxy at this port of this computer.
+    pub fn through_proxy(
+        proxy: Option<u16>,
+        profile: ChainProfile,
+        sources: &[&str],
+        accounts: Accounts,
+    ) -> Result<Self, NoAnswer> {
+        let all = sources
+            .iter()
+            .map(|url| Source::new(proxy, url, profile.chain_id));
         let sources = all.collect::<Result<Vec<_>, _>>()?;
         // Two paths on the same server are the same source.
         let mut names: Vec<&str> = sources.iter().map(Source::name).collect();
@@ -83,6 +96,7 @@ impl EvmNodes {
         }
         Ok(Self {
             profile,
+            proxy,
             sources,
             ethereum: None,
             accounts,
@@ -99,7 +113,7 @@ impl EvmNodes {
             "{} has no way through Ethereum",
             self.profile.name
         )))?;
-        self.ethereum = Some(Ethereum::new(source, payer, inbox)?);
+        self.ethereum = Some(Ethereum::new(self.proxy, source, payer, inbox)?);
         Ok(self)
     }
 

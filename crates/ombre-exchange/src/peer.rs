@@ -224,13 +224,19 @@ fn connect(address: &Address, tor: u16) -> Result<TcpStream, String> {
             answer[1]
         )));
     }
-    // The rest says from where Tor connects. That does not matter, but it is in front of everything else.
-    let rest = match answer[3] {
-        1 => 4 + 2,
-        4 => 16 + 2,
+    // The rest says from where Tor connects: an address of 4 or 16 bytes or a name with its length in front, and then a
+    // port. That does not matter, but it is in front of everything else.
+    let mut rest = [0; 255 + 2];
+    let length = match answer[3] {
+        1 => 4,
+        3 => {
+            read(&mut stream, &mut rest[..1], until).map_err(failed)?;
+            usize::from(rest[0])
+        }
+        4 => 16,
         _ => return Err(failed("an unknown answer".into())),
     };
-    read(&mut stream, &mut [0; 18][..rest], until).map_err(failed)?;
+    read(&mut stream, &mut rest[..length + 2], until).map_err(failed)?;
     Ok(stream)
 }
 
@@ -434,6 +440,11 @@ mod tests {
         );
         let long = try_it(b"\x05\0\x05\0\0\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
         assert_eq!(long, Ok(b"offers".to_vec()));
+        // Another program with the same protocol can answer with a name.
+        for name in [&b""[..], b"localhost", &[b'x'; 255]] {
+            let answer = [&[5, 0, 5, 0, 0, 3, name.len() as u8], name, &[0, 80]].concat();
+            assert_eq!(try_it(answer.leak()), Ok(b"offers".to_vec()));
+        }
         for (answer, why) in [
             (
                 &[5, 0, 5, 0xf0, 0, 1, 0, 0, 0, 0, 0, 0][..],
@@ -441,7 +452,7 @@ mod tests {
             ),
             (&[5, 255, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0], "something else than Tor"),
             (b"HTTP/1.1 400 Bad Request\r\n\r\n", "something else than Tor"),
-            (&[5, 0, 5, 0, 0, 3, 0, 0, 0, 0, 0, 0], "an unknown answer"),
+            (&[5, 0, 5, 0, 0, 2, 0, 0, 0, 0, 0, 0], "an unknown answer"),
         ] {
             let error = try_it(answer).unwrap_err();
             assert!(error.contains(why), "{error}");

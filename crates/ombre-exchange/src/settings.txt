@@ -1,6 +1,7 @@
 # Settings of Ombre Exchange. A line that begins with # is only a comment.
 
-# Your own Ombre node on this computer. It must run with the option --testnet, and have all blocks.
+# Your own Ombre node on this computer. It must run with the option --testnet and without --no-notary, and have all
+# blocks.
 ombred-port = 29744
 # If ombred was started with --rpc-login:
 #ombred-login = name:password
@@ -18,6 +19,17 @@ source = https://arbitrum-sepolia.api.onfinality.io/public
 # One server that knows Ethereum's test network Sepolia. If Arbitrum stops, everything goes through Ethereum.
 ethereum-source = https://ethereum-sepolia-rpc.publicnode.com
 
+# Ombre's signers make an OMB payment final. They sign every decision, and they also write it into a contract on
+# Algorand. This server can read the contract. One is enough, because it can only hold a swap back. If you name two or
+# three, two of them must say the same. Without this line, the program relies on the signatures alone.
+algorand-source = https://testnet-api.4160.nodely.dev
+# If the server wants a key:
+#algorand-source = https://algorand-testnet-algod.gateway.tatum.io x-api-key: KEY
+
+# All these servers see from where you ask. With this line, the program asks them through a SOCKS5 proxy on this
+# computer, for example through Tor. Some servers refuse that.
+#proxy = 9050
+
 # A folder on another disk, for example a USB stick. The keys of a swap are only on this computer. If its disk breaks
 # during a swap, you lose what you have paid. With a backup, you can go on with another disk or computer.
 #backup = /media/stick
@@ -25,8 +37,7 @@ ethereum-source = https://ethereum-sepolia-rpc.publicnode.com
 # How much OMB one swap may have, and how many swaps you allow at the same time. Each one has an account of its own.
 most-omb = 100
 swaps = 1
-# While few people mine Ombre, its last blocks are easy to rewrite. So more confirmations are better for larger
-# amounts. Their number can be 20, 60 or 120.
+# An OMB payment needs 20 confirmations besides the signatures. For larger amounts you can ask for more: 60 or 120.
 #confirmations = 60 from 50 OMB
 
 # What you offer to others. Without any offer, nobody can connect to this program.

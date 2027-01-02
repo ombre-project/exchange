@@ -4,6 +4,7 @@
 //! The engine has no connection of its own. The crate `swap-nodes` implements these traits with real nodes, and the
 //! tests of this crate do it with simulated chains.
 
+use crate::decide::Fixed;
 use crate::errand::Errand;
 use core::fmt;
 use swap_keys::{EscrowTerms, EvmAddress, JointAccount, JointSpendKey, Role, SpendShare, Word};
@@ -326,6 +327,14 @@ pub struct OmbreNode {
     pub synchronized: bool,
 }
 
+impl OmbreNode {
+    /// Whether a payment that is sent now will be final in time: the checkpoint signers are at work, if this is the last
+    /// block that they have made final, or there are none.
+    pub fn is_settled(&self, fixed: Option<u64>) -> bool {
+        fixed.map_or(Fixed::NoSigners, Fixed::UpTo).keeps_up(self.height)
+    }
+}
+
 /// The joint address of a swap, and what is needed to watch it.
 #[derive(Clone, Copy, Debug)]
 pub struct Watch<'a> {
@@ -346,8 +355,17 @@ pub struct Incoming {
     pub unlock_time: u64,
     /// Whether it was newly mined.
     pub coinbase: bool,
-    /// How many blocks follow the one that contains it, or `None` while it is in no block.
-    pub blocks_after: Option<u32>,
+    /// The block that contains it, or `None` while it is in no block.
+    pub block: Option<InBlock>,
+}
+
+/// The place of something in Ombre's chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InBlock {
+    /// The height of its block.
+    pub height: u64,
+    /// How many blocks follow that one.
+    pub blocks_after: u32,
 }
 
 /// An OMB payment that the wallet has made. It is sent separately.
@@ -383,6 +401,10 @@ pub trait Ombre {
     /// Asks the node which chain it has.
     fn node(&mut self) -> Result<OmbreNode, NoAnswer>;
 
+    /// The height of the newest block that Ombre's checkpoint signers have made final. Nobody can undo that block or one
+    /// before it any more. `None`: this network has no such signers.
+    fn fixed(&mut self) -> Result<Option<u64>, NoAnswer>;
+
     /// A new address of the user's wallet, for the OMB that come out of a swap.
     fn new_address(&mut self) -> Result<String, NoAnswer>;
 
@@ -405,7 +427,7 @@ pub trait Ombre {
     fn send_payment(&mut self, payment: &Payment) -> Result<Sending, NoAnswer>;
 
     /// Sends everything on to `to` that can be spent at the joint address, unless that is on its way already. Gives the
-    /// transaction ID once the OMB have the usual number of confirmations there.
+    /// transaction ID once the OMB have the usual number of confirmations there, and Ombre does not undo that any more.
     fn collect(&mut self, watch: &Watch<'_>, key: &JointSpendKey, to: &str)
     -> Result<Option<Word>, NoAnswer>;
 }

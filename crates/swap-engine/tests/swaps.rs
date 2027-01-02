@@ -126,8 +126,11 @@ fn larger_swaps_with_more_confirmations() {
         pair.run(0, longest, |age, pair| {
             // The buyer does not confirm one block too early.
             if pair.escrow_state() == EscrowState::Open && age > 20 * MINUTE {
-                let incoming = pair.payment().unwrap();
-                assert!(incoming.blocks_after <= Some(confirmations), "{incoming:?}");
+                let block = pair.payment().unwrap().block;
+                assert!(
+                    block.is_none_or(|block| block.blocks_after <= confirmations),
+                    "{block:?}"
+                );
             }
             [true, true]
         });

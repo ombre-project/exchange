@@ -209,6 +209,17 @@ impl Record {
         }
     }
 
+    /// Whether this side may still have to decide something that depends on Ombre's checkpoints: the seller before the
+    /// payment, and the buyer until `ready` or a refund.
+    pub(crate) fn needs_checkpoint(&self) -> bool {
+        match self.role() {
+            Role::Seller => !self.payment_out,
+            Role::Buyer => {
+                !self.has_signed(Call::Ready) && !self.has_signed(Call::Refund) && self.revealed.is_none()
+            }
+        }
+    }
+
     /// Whether this side has signed such a transaction. A claim or refund then counts as public.
     pub(crate) fn has_signed(&self, call: Call) -> bool {
         self.signed.iter().any(|signed| signed.call == call)

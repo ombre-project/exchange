@@ -84,6 +84,9 @@ pub struct ChainProfile {
     pub chain_id: u64,
     /// The Ombre network that goes with it. Real money is never swapped for coins of a test network.
     pub network: Network,
+    /// Who signs the checkpoints of that network. These are the lists in `src/checkpoints/signed_checkpoints.cpp` of
+    /// Ombre's source, written in the same way and in the same order.
+    pub signers: &'static [&'static str],
     /// The contract that opens escrows. Without it, no swap can start.
     pub factory: Option<EvmAddress>,
     /// The way through Ethereum, if the chain has one.
@@ -121,13 +124,26 @@ const FACTORY: EvmAddress = address("2bECC592A977064D925A902243520D00dBc49340");
 /// Where the test token is on every test network, for the same reason.
 const TEST_USDT: EvmAddress = address("e941187eA6215d71F0B55E17B6592Cc8e319EBC9");
 
+/// Who signs the checkpoints of Ombre's testnet.
+const TESTNET_SIGNERS: &str = "1:0:782320480:3:\
+    6293bb2d26f8c2578ea6c28da86370112400f9a610b6fc3d4ace9c52021859e0,\
+    f5dba4107818526723a32b52e0186f23847c13ab7f8ddcb8b87ed0d03f9df29d,\
+    3b1ef6db6ab525e81205eb58b41fcca1ac40168ba4b23de562eeeda648fda38f,\
+    94a1915cf80170e47b33c86a1178cf47e54db6d8091c8003d8cacf1f79960bdc,\
+    a23519252359c5e06748227223bbb40fc981ddf43b0a6a060c5f1522bc8149c2";
+
+// Without checkpoints, somebody with enough computers can undo an OMB payment. So real money must wait for the signers.
+const _: () =
+    assert!(ChainProfile::ARBITRUM_ONE.factory.is_none() || !ChainProfile::ARBITRUM_ONE.signers.is_empty());
+
 impl ChainProfile {
     /// Arbitrum One. `docs/protocol.md` explains the values in sections 6 and 10. It names no factory yet, so this
-    /// version of the program cannot start a swap with real money.
+    /// version of the program cannot start a swap with real money. Ombre's mainnet has no checkpoint signers yet.
     pub const ARBITRUM_ONE: Self = Self {
         name: "Arbitrum One",
         chain_id: swap_keys::ARBITRUM_ONE,
         network: Network::Mainnet,
+        signers: &[],
         factory: None,
         inbox: Some(Inbox {
             ethereum: 1,
@@ -169,6 +185,7 @@ impl ChainProfile {
         name: "Arbitrum Sepolia",
         chain_id: 421_614,
         network: Network::Testnet,
+        signers: &[TESTNET_SIGNERS],
         factory: Some(FACTORY),
         inbox: Some(Inbox {
             ethereum: 11_155_111, // Ethereum's test network Sepolia
@@ -196,6 +213,7 @@ impl ChainProfile {
         name: "a private chain",
         chain_id: 31_337,
         network: Network::Regtest,
+        signers: &[],
         inbox: match Self::ARBITRUM_SEPOLIA.inbox {
             Some(inbox) => Some(Inbox {
                 ethereum: 31_338,

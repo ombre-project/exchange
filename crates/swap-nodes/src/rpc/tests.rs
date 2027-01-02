@@ -13,10 +13,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A server that gives these answers, one after the other, on as many connections as it takes. An empty answer closes
 /// the connection.
-struct Fake {
-    url: String,
+pub(crate) struct Fake {
+    pub(crate) url: String,
     /// What it was asked: the number of the connection, the headers in small letters, and the body.
-    asked: Arc<Mutex<Vec<(usize, String, String)>>>,
+    pub(crate) asked: Arc<Mutex<Vec<(usize, String, String)>>>,
 }
 
 /// A connection with or without TLS.
@@ -24,7 +24,7 @@ trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
 impl Fake {
-    fn new(answers: Vec<String>) -> Self {
+    pub(crate) fn new(answers: Vec<String>) -> Self {
         Self::with(answers, "http", |stream| Box::new(stream))
     }
 
@@ -74,14 +74,14 @@ impl Fake {
     }
 }
 
-fn with_status(status: &str, headers: &str, body: &str) -> String {
+pub(crate) fn with_status(status: &str, headers: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}\r\n{body}",
         body.len()
     )
 }
 
-fn ok(body: impl ToString) -> String {
+pub(crate) fn ok(body: impl ToString) -> String {
     with_status("200 OK", "", &body.to_string())
 }
 
@@ -340,7 +340,7 @@ fn another_computer_must_prove_who_it_is() {
     let good = || ok(json!({"id": 0, "result": "secret"}));
     let ask = |certificate, root| {
         let fake = with_tls(certificate, vec![good(), good()]);
-        let mut server = Server::with_roots(&fake.url, "/key", None, TIMEOUT, trusts(root)).unwrap();
+        let mut server = Server::with_roots(None, &fake.url, "/key", None, TIMEOUT, trusts(root)).unwrap();
         let results = [(); 2].map(|()| server.call("method", json!([])));
         let asked = fake.asked.lock().unwrap().len();
         let result = results.into_iter().collect::<Result<Vec<_>, _>>();
@@ -365,6 +365,93 @@ fn another_computer_must_prove_who_it_is() {
     assert!(result.is_err() && asked == 0, "{result:?}");
 }
 
+/// The names and ports that a proxy was asked for.
+type Asked = Arc<Mutex<Vec<(String, u16)>>>;
+
+/// A SOCKS5 proxy that takes every name for this computer, unless it says no. Gives its port and what it was asked for.
+fn proxy(refuses: bool) -> (u16, Asked) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Asked::default();
+    let list = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, mut hello, mut head) = (stream.unwrap(), [0; 3], [0; 5]);
+            stream.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            stream.read_exact(&mut head).unwrap();
+            assert_eq!(head[..4], [5, 1, 0, 3], "the proxy must get the name");
+            let mut name = vec![0; head[4].into()];
+            stream.read_exact(&mut name).unwrap();
+            let mut port = [0; 2];
+            stream.read_exact(&mut port).unwrap();
+            let port = u16::from_be_bytes(port);
+            list.lock()
+                .unwrap()
+                .push((String::from_utf8(name).unwrap(), port));
+            if refuses {
+                stream.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                continue;
+            }
+            let mut other = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let (mut from, mut to) = (stream.try_clone().unwrap(), other.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+            std::thread::spawn(move || std::io::copy(&mut other, &mut stream));
+        }
+    });
+    (port, asked)
+}
+
+#[test]
+fn other_computers_are_reached_through_the_proxy() {
+    const EXAMPLE_COM: &[u8] = include_bytes!("certificates/other-name.pem");
+    let good = || ok(json!({"id": 0, "result": "secret"}));
+    let port_of = |fake: &Fake| fake.url.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+    let ask = |proxy: u16, url: &str| {
+        let mut server = Server::with_roots(Some(proxy), url, "/key", None, TIMEOUT, trusts(ROOT)).unwrap();
+        let result = server.call("method", json!([]));
+        result.map_err(|failure| NoAnswer::from(failure).0)
+    };
+    let fake = with_tls(EXAMPLE_COM, vec![good(), good()]);
+    let port = port_of(&fake);
+    let url = format!("https://example.com:{port}");
+    let (open, asked) = proxy(false);
+    assert_eq!(ask(open, &url), Ok(json!("secret")));
+    assert_eq!(*asked.lock().unwrap(), [("example.com".to_owned(), port)]);
+    let head = fake.asked.lock().unwrap()[0].1.clone();
+    assert!(head.starts_with("post /key http/1.1\r\n"), "{head}");
+    // The proxy says no, or there is none.
+    let (closed, _) = proxy(true);
+    let nobody = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    for (proxy, expected) in [(closed, "host unreachable"), (nobody, "onnection refused")] {
+        // The second one only looks like this computer.
+        for host in ["example.com", "127.0.0.1.example.com"] {
+            let error = ask(proxy, &format!("https://{host}:{port}")).unwrap_err();
+            let begin = format!("https://{host}:{port} through the proxy at port {proxy}: ");
+            assert!(error.starts_with(&begin) && error.contains(expected), "{error}");
+        }
+    }
+    // The proxy can lead to somebody else, but nobody else has the certificate.
+    let other = with_tls(GOOD, vec![good()]);
+    let error = ask(open, &format!("https://example.com:{}", port_of(&other))).unwrap_err();
+    assert!(error.contains("not valid for name"), "{error}");
+    assert!(other.asked.lock().unwrap().is_empty());
+
+    // What is on this computer needs no proxy.
+    asked.lock().unwrap().clear();
+    let here = [with_tls(GOOD, vec![good()]), Fake::new(vec![good()])];
+    for fake in &here {
+        assert_eq!(ask(open, &fake.url), Ok(json!("secret")), "{}", fake.url);
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}
+
 #[test]
 fn the_certificates_of_the_system_are_used() {
     // Whatever they are, nobody has signed the certificate for this test.
@@ -383,7 +470,7 @@ fn the_certificates_of_the_system_are_used() {
 fn a_key_in_the_url_is_never_shown() {
     let fake = with_tls(GOOD, vec![with_status("500 Oh", "", ""), String::new()]);
     let url = format!("{}/v2/my-secret-key?dkey=another", fake.url);
-    let mut server = Server::with_roots(&url, "", None, TIMEOUT, trusts(ROOT)).unwrap();
+    let mut server = Server::with_roots(None, &url, "", None, TIMEOUT, trusts(ROOT)).unwrap();
     for _ in 0..2 {
         let error = NoAnswer::from(server.call("method", json!([])).unwrap_err()).0;
         assert!(error.starts_with(&format!("{}: ", fake.url)), "{error}");

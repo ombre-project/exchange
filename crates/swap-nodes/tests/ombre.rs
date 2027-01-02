@@ -3,6 +3,7 @@
 
 mod lab;
 use lab::ombre::*;
+use lab::signers::Council;
 use lab::world::{copy, template};
 use lab::*;
 
@@ -10,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use swap_engine::*;
 use swap_keys::*;
 use swap_nodes::*;
@@ -62,13 +63,28 @@ struct Bench {
 
 impl Bench {
     fn new(name: &str) -> Self {
+        Self::with_signers(name, &[])
+    }
+
+    /// The same with these lists of checkpoint signers.
+    fn with_signers(name: &str, lists: &[String]) -> Self {
         let folder = folder(name);
         copy(template(), &folder);
-        let node = Ombred::start(&folder);
+        let mut options = Vec::new();
+        for list in lists {
+            options.extend(["--checkpoint-signer", "--test-signer-list", list]);
+        }
+        let node = Ombred::start_with(&folder, &options);
         let joint = Joint::new(&node);
+        let [seller, buyer] = ["seller", "buyer"].map(|name| {
+            user_with(OmbreSettings {
+                signers: lists.to_vec(),
+                ..node.settings(name)
+            })
+        });
         Self {
-            seller: node.user("seller"),
-            buyer: node.user("buyer"),
+            seller,
+            buyer,
             address: joint.address.clone(),
             joint,
             node,
@@ -95,6 +111,20 @@ impl Bench {
         nodes.incoming(&self.joint.watch())
     }
 
+    /// How this amount looks at the joint address now, with so many blocks after its own.
+    fn omb(&self, amount: u64, blocks_after: Option<u32>) -> Incoming {
+        let place = |blocks_after| InBlock {
+            height: self.node.height() - 1 - u64::from(blocks_after),
+            blocks_after,
+        };
+        Incoming {
+            amount,
+            unlock_time: 0,
+            coinbase: false,
+            block: blocks_after.map(place),
+        }
+    }
+
     fn collect(&mut self, to: &str) -> Result<Option<Word>, NoAnswer> {
         self.joint.collect(&mut self.buyer, to)
     }
@@ -115,15 +145,6 @@ impl Bench {
 
 /// What is not worth a transaction, as in the program.
 const DUST: u64 = OMB / 100;
-
-fn omb(amount: u64, blocks_after: Option<u32>) -> Incoming {
-    Incoming {
-        amount,
-        unlock_time: 0,
-        coinbase: false,
-        blocks_after,
-    }
-}
 
 #[test]
 #[ignore = "needs ombred and ombre-wallet-rpc"]
@@ -148,27 +169,27 @@ fn omb_go_to_a_joint_address_and_on_to_a_wallet() {
     bench.restart(true);
     for _ in 0..3 {
         assert_eq!(bench.seller.send_payment(&payment), Ok(Sending::Sent));
-        assert_eq!(bench.incoming(false), Ok(vec![omb(7 * OMB, None)]));
-        assert_eq!(bench.incoming(true), Ok(vec![omb(7 * OMB, None)]));
+        assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, None)]));
+        assert_eq!(bench.incoming(true), Ok(vec![bench.omb(7 * OMB, None)]));
     }
     bench.mine(1);
-    assert_eq!(bench.incoming(false), Ok(vec![omb(7 * OMB, Some(0))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, Some(0))]));
     assert_eq!(bench.seller.send_payment(&payment), Ok(Sending::Sent));
     assert!(bench.seller.balance().unwrap() < before - 7 * OMB);
     bench.mine(3);
     bench.restart(false);
-    assert_eq!(bench.incoming(false), Ok(vec![omb(7 * OMB, Some(3))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, Some(3))]));
 
     // The buyer gets the other half of the key. Ombre lets nobody spend an output before it is ten blocks old.
     let to = bench.buyer.new_address().unwrap();
     assert_eq!(bench.collect(&to), Ok(None));
-    assert_eq!(bench.incoming(false), Ok(vec![omb(7 * OMB, Some(3))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, Some(3))]));
     bench.mine(6);
     assert_eq!(bench.collect(&to), Ok(None), "this sends them on");
     assert_eq!(bench.collect(&to), Ok(None));
     assert_eq!(
         bench.incoming(false),
-        Ok(vec![omb(7 * OMB, Some(9))]),
+        Ok(vec![bench.omb(7 * OMB, Some(9))]),
         "spent, but still there"
     );
     bench.mine(1);
@@ -180,7 +201,7 @@ fn omb_go_to_a_joint_address_and_on_to_a_wallet() {
     assert_eq!(bench.collect(&to), Ok(Some(txid)));
     // The wallet without the spend key cannot see that something was spent. The engine still needs to see it.
     bench.restart(false);
-    assert_eq!(bench.incoming(false), Ok(vec![omb(7 * OMB, Some(20))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, Some(20))]));
     let got = bench.buyer.balance().unwrap();
     assert!((7 * OMB - OMB / 5..7 * OMB).contains(&got), "{got}");
 }
@@ -192,7 +213,7 @@ fn undone_blocks_are_noticed() {
     let payment = bench.seller.make_payment(&bench.address, OMB).unwrap();
     bench.seller.send_payment(&payment).unwrap();
     bench.mine(5);
-    assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, Some(4))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(OMB, Some(4))]));
     // As long as the node has no new blocks, the wallet still shows the old ones. That is no answer.
     bench.node.undo(5);
     let error = bench.incoming(false).unwrap_err();
@@ -200,7 +221,7 @@ fn undone_blocks_are_noticed() {
     // The payment went back into the pool, and so it gets into the first new block.
     for after in 0..5 {
         bench.mine(1);
-        assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, Some(after))]));
+        assert_eq!(bench.incoming(false), Ok(vec![bench.omb(OMB, Some(after))]));
     }
     // Now it is lost altogether, and the seller sends it again.
     bench.node.undo(5);
@@ -208,7 +229,75 @@ fn undone_blocks_are_noticed() {
     bench.mine(6);
     assert_eq!(bench.incoming(false), Ok(vec![]));
     assert_eq!(bench.seller.send_payment(&payment), Ok(Sending::Sent));
-    assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, None)]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(OMB, None)]));
+}
+
+#[test]
+#[ignore = "needs ombred and ombre-wallet-rpc"]
+fn collected_omb_are_certain_when_nobody_can_undo_that() {
+    let mut council = Council::new(1, 4711);
+    let mut bench = Bench::with_signers("certain", &[council.list()]);
+    bench.pay(&bench.address.clone(), 7 * OMB);
+    bench.mine(11);
+    let to = bench.buyer.new_address().unwrap();
+    assert_eq!(bench.collect(&to), Ok(None), "this sends them on");
+    // The signers are away. Then even 20 blocks can be undone, and the OMB are at the joint address again.
+    bench.mine(20);
+    assert_eq!(bench.collect(&to), Ok(None));
+    bench.node.undo(20);
+    bench.node.forget();
+    bench.mine(20);
+    assert_eq!(bench.collect(&to), Ok(None), "this sends them on once more");
+    let block = bench.node.height();
+    bench.mine(20);
+    // The signers decide on a block below that, and then on one above it or on the same.
+    let below = (block - 1) / 5 * 5;
+    council.decide(&bench.node, below);
+    assert_eq!(bench.collect(&to), Ok(None));
+    council.decide(&bench.node, below + 5);
+    assert!(bench.collect(&to).unwrap().is_some());
+
+    // This time they do not come back. After a day of blocks, Ombre's nodes undo that only for a checkpoint.
+    bench.pay(&bench.address.clone(), 5 * OMB);
+    bench.mine(11);
+    assert_eq!(bench.collect(&to), Ok(None));
+    bench.mine(1440);
+    assert_eq!(bench.collect(&to), Ok(None));
+    bench.mine(1);
+    assert!(bench.collect(&to).unwrap().is_some());
+}
+
+#[test]
+#[ignore = "needs ombred and ombre-wallet-rpc"]
+fn wallets_follow_the_node_however_many_blocks_change() {
+    // After a long pause of the signers, a checkpoint can lead a node to a chain that differs in more than 100 blocks.
+    let mut bench = Bench::new("deep");
+    let payment = bench.seller.make_payment(&bench.address, 7 * OMB).unwrap();
+    assert_eq!(bench.seller.send_payment(&payment), Ok(Sending::Sent));
+    bench.mine(140);
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, Some(139))]));
+    let (paid, to) = (bench.seller.funds().unwrap(), bench.buyer.new_address().unwrap());
+    // Now the buyer has two wallets for the joint address, and the OMB are on their way out of it.
+    assert_eq!(bench.collect(&to), Ok(None));
+    assert!(bench.buyer.funds().unwrap().0 > 6 * OMB);
+    bench.node.undo(130);
+    bench.node.forget();
+    bench.mine(135);
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, Some(144))]));
+    assert_eq!(bench.seller.funds().unwrap(), paid);
+    // This time, the payment is undone as well, and the seller sends it again.
+    bench.node.undo(150);
+    bench.node.forget();
+    bench.mine(20);
+    assert_eq!(bench.seller.send_payment(&payment), Ok(Sending::Sent));
+    bench.mine(135);
+    bench.restart(false);
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(7 * OMB, Some(134))]));
+    assert_eq!(bench.seller.funds().unwrap(), paid);
+    assert_eq!(bench.collect(&to), Ok(None));
+    bench.mine(11);
+    assert!(bench.collect(&to).unwrap().is_some());
+    assert!(bench.buyer.balance().unwrap() > 6 * OMB);
 }
 
 #[test]
@@ -272,7 +361,7 @@ fn a_payment_whose_coins_are_spent_elsewhere_is_impossible() {
     bench.mine(12);
     assert_eq!(bench.buyer.send_payment(&payment), Ok(Sending::Sent));
     bench.mine(1);
-    assert_eq!(bench.incoming(false), Ok(vec![omb(2 * OMB, Some(0))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(2 * OMB, Some(0))]));
 }
 
 #[test]
@@ -439,7 +528,7 @@ fn a_damaged_wallet_for_a_joint_address_is_made_again() {
     bench.pay(&bench.address.clone(), OMB);
     bench.mine(11);
     let to = bench.buyer.new_address().unwrap();
-    assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, Some(10))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(OMB, Some(10))]));
     assert_eq!(bench.collect(&to), Ok(None));
     let files: PathBuf = bench.node.folder.join("buyer/joint/wallets");
     for (part, damage) in [("", "nonsense"), (".keys", "nonsense"), (".keys", "")] {
@@ -466,8 +555,11 @@ fn two_swaps_do_not_mix() {
     bench.mine(10);
     bench.pay(&other.address, 4 * OMB);
     for _ in 0..2 {
-        assert_eq!(bench.incoming(false), Ok(vec![omb(3 * OMB, Some(9))]));
-        assert_eq!(bench.buyer.incoming(&other.watch()), Ok(vec![omb(4 * OMB, None)]));
+        assert_eq!(bench.incoming(false), Ok(vec![bench.omb(3 * OMB, Some(9))]));
+        assert_eq!(
+            bench.buyer.incoming(&other.watch()),
+            Ok(vec![bench.omb(4 * OMB, None)])
+        );
     }
     let to = bench.buyer.new_address().unwrap();
     assert_eq!(bench.collect(&to), Ok(None));
@@ -479,10 +571,10 @@ fn two_swaps_do_not_mix() {
     bench.mine(10);
     assert_eq!(
         bench.buyer.incoming(&other.watch()),
-        Ok(vec![omb(4 * OMB, Some(9))])
+        Ok(vec![bench.omb(4 * OMB, Some(9))])
     );
     assert_eq!(other.collect(&mut bench.buyer, &to), Ok(None));
-    assert_eq!(bench.incoming(false), Ok(vec![omb(3 * OMB, Some(19))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(3 * OMB, Some(19))]));
     bench.mine(11);
     let first = bench.collect(&to).unwrap().unwrap();
     let second = other.collect(&mut bench.buyer, &to).unwrap().unwrap();
@@ -658,34 +750,51 @@ fn wallet_programs_that_end_are_started_again() {
     let mut bench = Bench::new("ended");
     bench.pay(&bench.address.clone(), OMB);
     bench.mine(3);
-    assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, Some(2))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(OMB, Some(2))]));
     let before = bench.seller.funds().unwrap();
     // The computer has no memory left, and ends both programs of each side.
-    for process in std::fs::read_dir("/proc").unwrap().filter_map(Result::ok) {
-        let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
-        let line = String::from_utf8_lossy(&line).into_owned();
-        let own = bench.node.folder.join("seller");
-        let own = line.contains(own.to_str().unwrap())
-            || line.contains(own.with_file_name("buyer").to_str().unwrap());
-        if own && !line.starts_with("sh\0") {
-            let id = process.file_name();
-            assert!(
-                std::process::Command::new("kill")
-                    .arg("-9")
-                    .arg(id)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+    let folders = ["seller", "buyer"].map(|name| bench.node.folder.join(name).display().to_string());
+    // The number and the command line of each program for one of these folders, and of the shells that run them
+    let programs = || {
+        let processes = std::fs::read_dir("/proc").unwrap().filter_map(Result::ok);
+        let all = processes.map(|process| {
+            let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
+            let id = process.file_name().into_string().unwrap();
+            (id, String::from_utf8_lossy(&line).into_owned())
+        });
+        let own = all.filter(|(_, line)| folders.iter().any(|folder| line.contains(folder)));
+        own.collect::<Vec<_>>()
+    };
+    let mut ports = Vec::new();
+    for (id, line) in programs() {
+        if !line.starts_with("sh\0") {
+            let after = line.split("--rpc-bind-port\0").nth(1).unwrap();
+            ports.push(after.split('\0').next().unwrap().parse::<u16>().unwrap());
+            let kill = std::process::Command::new("kill").args(["-9", &id]).status();
+            assert!(kill.unwrap().success());
         }
     }
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(bench.seller.funds().is_err());
-    // The engine asks the node before it does anything else.
+    // Their shells end as well.
+    let end = Instant::now() + Duration::from_secs(10);
+    while let [(_, line), ..] = &programs()[..] {
+        assert!(Instant::now() < end, "{line} is still there");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Somebody else has their ports now.
+    assert_eq!(ports.len(), 4);
+    let others = ports
+        .iter()
+        .map(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).unwrap());
+    let _others: Vec<_> = others.collect();
+    // The engine asks the node before it does anything else. Programs that work are left alone.
     bench.seller.node().unwrap();
     bench.buyer.node().unwrap();
+    let new = programs();
+    bench.seller.node().unwrap();
+    bench.buyer.node().unwrap();
+    assert_eq!((programs(), new.len()), (new, 12));
     assert_eq!(bench.seller.funds().unwrap(), before);
-    assert_eq!(bench.incoming(false), Ok(vec![omb(OMB, Some(2))]));
+    assert_eq!(bench.incoming(false), Ok(vec![bench.omb(OMB, Some(2))]));
 }
 
 #[test]
@@ -744,9 +853,9 @@ fn what_cannot_work_is_reported() {
         ..node.settings("c")
     })
     .unwrap();
-    assert_eq!(nodes.problem(), None);
+    assert!(nodes.problems().is_empty());
     let error = nodes.node().unwrap_err();
-    assert_eq!(nodes.problem(), Some(&*error.0));
+    assert_eq!(nodes.problems(), [error.0]);
     assert!(nodes.balance().unwrap_err().0.contains("No wallet file"));
     assert!(nodes.open_wallet("wallet", "").is_err());
     nodes.create_wallet("wallet", "right").unwrap();
@@ -778,5 +887,5 @@ fn what_cannot_work_is_reported() {
     );
     nodes.open_wallet("wallet", "right").unwrap();
     assert_eq!(nodes.balance(), Ok(0));
-    assert!(nodes.node().is_ok() && nodes.problem().is_none());
+    assert!(nodes.node().is_ok() && nodes.problems().is_empty());
 }

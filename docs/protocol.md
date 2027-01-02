@@ -2,8 +2,8 @@
 
 This is a draft, and nobody outside the project has reviewed it. `crates/swap-keys` implements sections 2 to 4, and
 `contracts` implements section 5. `crates/swap-engine` decides everything as sections 6 to 9 say, and
-`crates/swap-nodes` connects it to the nodes of both chains. `crates/ombre-exchange` is the program that people use.
-This version of it works on test networks only.
+`crates/swap-nodes` connects it to the nodes of both chains and checks the signed checkpoints of Ombre.
+`crates/ombre-exchange` is the program that people use. This version of it works on test networks only.
 
 ## 1. The idea
 
@@ -199,9 +199,10 @@ payment there is final. All times count from the opening of the escrow. For 20 c
 | :--- | :--- | :--- |
 | Confirmations | 20 | Monero had to undo 18 blocks in September 2025. Ten would not have been enough. |
 | Wait for 1 + 20 blocks | 21 minutes on average | 99.9% are done after 38 minutes, or 2.5 hours if the hash rate drops to a quarter |
+| Wait for a signed checkpoint | 6 to 10 minutes | Ombre's signers decide on every fifth block, once five more are on top of it (section 9, rule 23) |
 | The seller sends the OMB | within 1.5 hours | 30 minutes until Ethereum has finalized the escrow, and 1 hour in reserve |
 | The buyer gives up without a payment | after 1 hour and 40 minutes | 10 minutes for a payment that is on its way |
-| The buyer decides | within 4 hours | these 1.5 hours, and 2.5 hours for the blocks |
+| The buyer decides | within 4 hours | these 1.5 hours, and 2.5 hours for the blocks and the checkpoint |
 | T1 | 30 hours | 4 hours, 30 minutes to act, 24.5 hours until a transaction can be forced in through Ethereum, and 1 hour that Arbitrum's clock may run ahead |
 | T2 | 56 hours | T1, 30 minutes to act, and the same 25.5 hours |
 
@@ -250,13 +251,14 @@ Why 8 hours: in January 2022, Arbitrum One was down for about 7 hours
 1. The two programs exchange four messages (see below). Then both have the same deal and the same joint address. After
    that, they send each other nothing any more. Everything else happens on the two chains.
 2. Before a side sends its keys, it saves its shares. After it has got the other side's keys, it checks them.
-3. The buyer opens the escrow and pays into it, at most 30 minutes after the agreement.
+3. The buyer opens the escrow and pays into it, at most 30 minutes after the agreement. Neither side pays anything
+   while Ombre's checkpoint signers are not at work.
 4. The seller waits until Ethereum has finalized the opening, and checks the escrow. Its address must follow from the
    agreed terms, the factory's event `Opened` must name it with these terms, it must be open, and it must hold at least
    the agreed amount. More is fine, because anybody can send something to that address. Then the seller sends the OMB to
    the joint address in one payment, at most 1.5 hours after the opening.
-5. The buyer waits for the confirmations, checks the payment (section 9) and calls `ready`, or refunds. The second table
-   below says when.
+5. The buyer waits for the confirmations and for a signed checkpoint, checks the payment (section 9) and calls `ready`,
+   or refunds. The second table below says when.
 6. The seller waits until Ethereum has finalized `ready`, and claims with `b`.
 7. The buyer computes the spend key `a + b mod L` and sends the OMB on to the buyer's own wallet.
 
@@ -270,8 +272,8 @@ minutes.
 ID (8 bytes), and 57 bytes for each offer. These are what the maker does (1: buy OMB, 2: sell OMB), the token (20), the
 price (16), the least and the most OMB (8 each) and the confirmations (4). The price is that of one OMB, in units of
 10^-18 of the token. The payment for an amount of OMB is rounded up to the smallest unit of the token, so both programs
-come to the same number, and message 1 names it. If the maker can begin no swap now, the list is empty. The taker sends
-message 1 only if the list still has the offer that the user has chosen.
+come to the same number, and message 1 names it. If the maker has no free account or no backup that works, the list is
+empty. The taker sends message 1 only if the list still has the offer that the user has chosen.
 
 **The messages.** Each one starts with the byte 1 for this version, its number as one byte, the deal ID, and the
 Keccak-256 hash of the message before it. In the first message, the deal ID and the hash are zeros. Numbers are
@@ -295,8 +297,8 @@ message 4 shows some of the seller's coins.
 | :--- | :--- | :--- | :--- | :--- |
 | is not there, or is wrong | wait | refund | refund | refund |
 | is in no block yet | wait | wait | refund | refund |
-| has too few confirmations | wait | wait | refund | wait |
-| has the confirmations | `ready` | `ready` | `ready` | `ready` |
+| has too few confirmations, or no checkpoint yet | wait | wait | refund | wait |
+| has the confirmations and a checkpoint | `ready` | `ready` | `ready` | `ready` |
 | cannot be seen, because the own Ombre node does not work | wait | wait | refund | refund |
 
 **The proof that the seller has the OMB** comes from `get_reserve_proof` of `ombre-wallet-rpc`. The message in it is the
@@ -314,6 +316,7 @@ wallet for swaps, moves only the OMB for sale into it, and never proves everythi
 | :--- | :--- | :--- |
 | No OMB arrives, or the wrong amount | The buyer refunds after 1 hour and 40 minutes | Each side has its own coins |
 | The buyer refunds after the OMB arrived | The seller uses `a` to take the OMB back | Each side has its own coins |
+| Ombre's checkpoint signers stop after the OMB were sent | The buyer refunds after 4 hours, and the seller uses `a` | Each side has its own coins |
 | The buyer disappears after the OMB arrived | The seller claims from T1 | The swap is complete. The buyer can collect the OMB at any later time |
 | The seller misses the last moment for a claim | The buyer refunds from T2 | Each side can take its own coins back. The OMB stays locked until the buyer acts |
 | The issuer freezes the escrow before the OMB are sent | The seller does not send them | The seller has lost nothing. The buyer's payment stays in the escrow until the issuer lets it go |
@@ -322,11 +325,15 @@ wallet for swaps, moves only the OMB for sale into it, and never proves everythi
 
 The protocol relies on both chains:
 
-- **Ombre:** nobody rewrites more blocks than the agreed confirmations. Otherwise the buyer can lose the OMB after the
-  seller's claim. **While few people mine Ombre, that is a real danger.** Ombre has its own variant of RandomX, so
-  Monero's miners cannot simply switch to it. But anybody can rent servers by the hour, and it does not take many of
-  them to overtake a small network. More confirmations make that longer, and hardly more difficult. So swaps must stay
-  small until the network has grown. For larger ones, 60 to 120 confirmations are better than 20.
+- **Ombre:** the blocks up to a signed checkpoint stay. Otherwise the buyer can lose the OMB after the seller's claim.
+  Confirmations alone cannot promise that: anybody can rent servers by the hour, and while few people mine Ombre, it
+  does not take many of them to overtake the network. But no node undoes a signed block, however much work another chain
+  has. Whoever has more computers than all miners together can only keep the signers from deciding. Then the swaps wait,
+  and what was paid goes back.
+- **The signers:** nobody has the keys of three of them. With these, a dishonest seller could sign a chain that only the
+  buyer's node gets to see. He would have to vote for it in public as well, in the contract on Algorand. Ombre's testnet
+  has five signers, and today one person runs all of them. **Ombre's mainnet has none yet.** So there the swaps stay
+  switched off, and the program cannot even be built with a factory on Arbitrum One before it knows them.
 - **Arbitrum One:** every transaction gets in after about 24 hours, if necessary through Ethereum, and contracts do what
   their code says. Arbitrum's Security Council can change both at once. It froze stolen coins twice in 2026: 30,766 ETH
   in [April](https://forum.arbitrum.foundation/t/security-council-emergency-action-21-04-2026/30803), and 8,426 ETH and
@@ -356,17 +363,18 @@ So it matters who publishes offers:
    be undone. So the seller claims only when `ready` is final, or when T1 has passed for good (section 6), and the buyer
    waits for T2 in the same way. A claim or refund is finished only when it is final too. Until then the program watches
    it, and sends it again if it disappears.
-4. **Check the OMB payment.** The joint address must hold one output of exactly the agreed amount, with `unlock_time` 0
-   and the agreed confirmations. Ombre's nodes do not relay a payment with another `unlock_time`, but a miner can still
-   put one into a block, and the buyer could then not spend it for years. Newly mined coins always have another
-   `unlock_time`, so they do not count either. The program computes the joint address itself (section 4). It asks the
-   wallet for everything that has ever arrived there (`transfer_type` is `all`), because the payment still counts when
-   the buyer has collected it. Whoever knows the address can also send something small there at any time. So the program
-   sends each output on by itself, the largest one first, and leaves there what is worth less than 0.01 OMB or a
-   hundredth of the rest. It compares the heights of the wallet and the node, because a wallet shows a payment that
-   Ombre has undone until it has read the new blocks. And the wallet for the joint address remembers no rings. If Ombre
-   undoes a payment that was already collected, and it gets into another block, a wallet that finds its old ring cannot
-   spend it again.
+4. **Check the OMB payment.** The joint address must hold one output of exactly the agreed amount, with `unlock_time` 0,
+   the agreed confirmations and a signed checkpoint (rule 23). Ombre's nodes do not relay a payment with another
+   `unlock_time`, but a miner can still put one into a block, and the buyer could then not spend it for years. Newly
+   mined coins always have another `unlock_time`, so they do not count either. The program computes the joint address
+   itself (section 4). It asks the wallet for everything that has ever arrived there (`transfer_type` is `all`), because
+   the payment still counts when the buyer has collected it. Whoever knows the address can also send something small
+   there at any time. So the program sends each output on by itself, the largest one first, and leaves there what is
+   worth less than 0.01 OMB or a hundredth of the rest. It compares the heights of the wallet and the node, because a
+   wallet shows a payment that Ombre has undone until it has read the new blocks. If more than 100 blocks have changed,
+   which a signed checkpoint can do after a long pause, a wallet does not follow the node by itself. Then the program
+   lets it read everything again. And the wallet for the joint address remembers no rings. If Ombre undoes a payment
+   that was already collected, and it gets into another block, a wallet that finds its old ring cannot spend it again.
 5. **A failed transaction publishes its secret too.** No claim or refund is sent after its last moment in section 6, and
    none while Arbitrum One makes no blocks, except through Ethereum before the safe deadline. Only a refund before any
    OMB has arrived is always harmless. Once a secret is out, holding back protects nothing any more. Then the program
@@ -404,11 +412,11 @@ So it matters who publishes offers:
     left over costs nothing. If no `PaidOut` came, the program calls `payout`. If that keeps failing, because the
     account cannot receive the payment, the user can name another address, and the program calls `payoutTo`.
 12. **Trust only the user's own Ombre node.** It must be synchronized, report the right `nettype`, have the right block
-    0, and not pass on the answers of another node. A private chain can imitate all of that, so each release also names
-    a recent block that the node must have. The node must also not refuse a chain with more work: `refused_height` in
-    `get_info` must be 0. Since commit 3.22, Ombre's nodes do not follow another chain if that would undo too many
-    blocks. As long as two such chains exist, a payment on either of them proves nothing. So no swap begins then, no OMB
-    are sent, and no payment counts.
+    0, and not pass on the answers of another node. A private chain can imitate all of that, but not the signatures of
+    rule 23. On a network without signers, the node must also not refuse a chain with more work: `refused_height` in
+    `get_info` must be 0. Ombre's nodes do not follow another chain if that would undo too many blocks. As long as two
+    such chains exist, and nobody decides between them, a payment on either of them proves nothing. So no swap begins
+    then, no OMB are sent, and no payment counts.
 13. **Believe no single source for Arbitrum One.** The program asks two or three independent sources, and nothing counts
     that only one of them shows: the newest block, the newest final one, everything about the swap in both, what the own
     account has, and whether there are new blocks at all. It reads all of that at one certain block, named by its hash.
@@ -416,7 +424,9 @@ So it matters who publishes offers:
     must still know the state of the last final block, which is about 20 minutes old. For Ethereum one source is enough:
     a false one can close the way in rule 7 or waste the ETH in the account there, and nothing else. Everything goes
     through TLS, with the root certificates of the computer, unless the source runs on the same computer. Two paths on
-    one server are one source, and no message shows a path, because it can contain a key of the user.
+    one server are one source, and no message shows a path, because it can contain a key of the user. If the user
+    wants that, the program asks all sources through a proxy such as Tor. The proxy then looks up the names, too, so
+    nobody else learns them.
 14. **Bound what the other side proposes.** Times, amounts, fees and confirmations outside the program's own limits end
     the talks before any key is made.
 15. **Only the expected message.** Every message names the deal, its number and the message before it. The program
@@ -445,8 +455,29 @@ So it matters who publishes offers:
     every entry is there before the message or transaction goes out that depends on it. While the backup does not work,
     no new swap begins, and a swap in which this side has paid nothing ends. All others go on.
 22. **One profile for each chain.** The chain ID, the factory, the tokens and their habits, all times of section 6, the
-    contracts on Ethereum, the gas limits and the reserve for fees are in one place for each EVM chain, and nowhere else
-    in the program.
+    contracts on Ethereum, the gas limits, the reserve for fees and the signers of Ombre's checkpoints are in one place
+    for each EVM chain, and nowhere else in the program.
+23. **An OMB payment is final when Ombre's signers say so.** They decide on every fifth block of Ombre, once it has five
+    more on top, and sign it. `docs/SIGNED_CHECKPOINTS.md` in Ombre's source explains that. The buyer confirms the OMB
+    only if they are in a block at or below such a checkpoint. The program checks each one by itself:
+    - **The signatures.** The program has its own lists of the signers (section 12), so the node cannot name others. The
+      record in `get_checkpoint` must be for the right network, and for the list that is in force at this height. The
+      list says how many signatures must count. Today these are three, and two of them must come from signers without a
+      bond. A signer with a bond has shown that he owns some OMB, and counts only as long as he does not spend them.
+      Only a node with all blocks can tell, so the user's own node must say that he `counts`. Without its word, it
+      takes three signers without a bond.
+    - **The contract.** The signers vote in a contract on Algorand. Its last decision, or the one before, must be the
+      same block. Otherwise the node is cut off from all others. The contract must also have the signers of the list.
+      One server is enough to ask, because a false one can only hold a swap back. Of two or three, two must agree. The
+      user can switch this check off, and then the signatures are enough.
+    - **First the checkpoint, then the wallet.** If Ombre undoes some blocks between these two questions, the payment is
+      gone when the program asks for it, and does not count. The other way round, it would.
+    - **The signers must be at work.** If the last checkpoint has more than 30 blocks on top, nobody begins a swap, and
+      neither side pays. A payment that is on its way has the times of section 6, and goes back if no checkpoint comes.
+    - **The end of a swap.** Whoever gets the OMB sends them on from the joint address to their own wallet. The swap is
+      over when this transaction has ten blocks on top, and a checkpoint covers it. Without one, it takes 1440 blocks,
+      about a day. Ombre's nodes undo a block only for a checkpoint once it has 600 blocks on top and they have had it
+      for ten hours. If Ombre undoes the transaction before that, the program sends the OMB on again.
 
 ## 10. Payments on Arbitrum One (chain ID 42161)
 
@@ -472,7 +503,7 @@ Transactions get into Arbitrum One from Ethereum (chain ID 1) through these cont
 ### The test network: Arbitrum Sepolia (chain ID 421614)
 
 Here, the program swaps with Ombre's testnet, and nothing is worth anything. The rules and all times are those of
-Arbitrum One.
+Arbitrum One. Ombre's testnet has signers already (section 12).
 
 | | Address | Decimals | Where it comes from |
 | :--- | :--- | ---: | :--- |
@@ -531,3 +562,15 @@ node reports in `get_info`.
 | testnet | `testnet` | `d482cf7fd283590e41da304e6b5c539be31449a59e1c8dcdbf44287eb87f0a1b` | 85 |
 | stagenet | `stagenet` | `2c6413edda8886b2d0ee333c9bd5ea126d29686421a0725edc82299831973044` | 109 |
 | regtest | `fakechain` | the same as mainnet | 7 |
+
+**The checkpoint signers** (section 9, rule 23) are in `src/checkpoints/signed_checkpoints.cpp` of Ombre's source. Only
+testnet has some yet. This is its first list, from block 0 on. Three of the five signatures are enough, nobody needs a
+bond, and the contract is the application `782320480` on Algorand's TestNet.
+
+| Signer | Key |
+| ---: | :--- |
+| 0 | `6293bb2d26f8c2578ea6c28da86370112400f9a610b6fc3d4ace9c52021859e0` |
+| 1 | `f5dba4107818526723a32b52e0186f23847c13ab7f8ddcb8b87ed0d03f9df29d` |
+| 2 | `3b1ef6db6ab525e81205eb58b41fcca1ac40168ba4b23de562eeeda648fda38f` |
+| 3 | `94a1915cf80170e47b33c86a1178cf47e54db6d8091c8003d8cacf1f79960bdc` |
+| 4 | `a23519252359c5e06748227223bbb40fc981ddf43b0a6a060c5f1522bc8149c2` |

@@ -9,6 +9,7 @@
 
 pub mod evm;
 pub mod ombre;
+pub mod signers;
 pub mod world;
 
 use rustls::pki_types::pem::PemObject;
@@ -163,34 +164,47 @@ pub struct Relay {
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
+/// Puts TLS around connections, with this certificate. Whoever trusts `src/rpc/certificates/root.pem` accepts it.
+fn tls(certificate: &[u8]) -> impl Fn(TcpStream) -> Box<dyn Stream> + Clone + Send + 'static {
+    // The key for the tests is no secret: 32 times the same byte, after the head that says what kind of key it is.
+    let head = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
+    let key = PrivatePkcs8KeyDer::from([&head[..], &[2; 32]].concat());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(certificate).unwrap()],
+            key.into(),
+        );
+    let config = Arc::new(config.unwrap());
+    move |stream| {
+        let connection = ServerConnection::new(config.clone()).unwrap();
+        Box::new(StreamOwned::new(connection, stream))
+    }
+}
+
 impl Relay {
     pub fn new(to: Rpc) -> Self {
-        Self::with(to, "http", |stream| Box::new(stream))
+        Self::with(to, "http://127.0.0.1", |stream| Box::new(stream))
     }
 
-    /// The same behind TLS. Whoever trusts `src/rpc/certificates/root.pem` can use it.
+    /// The same behind TLS.
     pub fn with_tls(to: Rpc) -> Self {
-        let certificate =
-            CertificateDer::from_pem_slice(include_bytes!("../../src/rpc/certificates/good.pem"));
-        // The key for the tests is no secret: 32 times the same byte, after the head that says what kind of key it is.
-        let head = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
-        let key = PrivatePkcs8KeyDer::from([&head[..], &[2; 32]].concat());
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![certificate.unwrap()], key.into());
-        let config = Arc::new(config.unwrap());
-        Self::with(to, "https", move |stream| {
-            let connection = ServerConnection::new(config.clone()).unwrap();
-            Box::new(StreamOwned::new(connection, stream))
-        })
+        let wrap = tls(include_bytes!("../../src/rpc/certificates/good.pem"));
+        Self::with(to, "https://127.0.0.1", wrap)
+    }
+
+    /// The same on another computer, as it seems. Only [`signers::Proxy`] finds it.
+    pub fn far_away(to: Rpc) -> Self {
+        let wrap = tls(include_bytes!("../../src/rpc/certificates/other-name.pem"));
+        Self::with(to, "https://example.com", wrap)
     }
 
     fn with(
         to: Rpc,
-        scheme: &str,
+        host: &str,
         wrap: impl Fn(TcpStream) -> Box<dyn Stream> + Clone + Send + 'static,
     ) -> Self {
         let port = free_port();
@@ -199,7 +213,7 @@ impl Relay {
         let rule: Arc<Mutex<Rule>> = Arc::new(Mutex::new(Box::new(|_, _, _| true)));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let relay = Self {
-            url: format!("{scheme}://127.0.0.1:{port}"),
+            url: format!("{host}:{port}"),
             gate,
             rule,
             asked,

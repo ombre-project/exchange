@@ -3,6 +3,7 @@
 
 mod sim;
 use sim::evm::TOKEN;
+use sim::ombre::Signers;
 use sim::*;
 use swap_engine::*;
 use swap_keys::{EvmAddress, Role, Word};
@@ -731,6 +732,7 @@ fn an_undone_omb_payment_is_sent_again() {
     // Ombre loses 15 blocks, and with them the payment. That is fewer than the agreed confirmations.
     for start in 16..60 {
         let mut pair = Pair::new(TOKEN);
+        pair.world.borrow_mut().ombre.signers = Signers::Nobody;
         pair.run(0, 4 * HOUR, |age, pair| {
             if age == start * MINUTE {
                 pair.world.borrow_mut().ombre.undo(15);
@@ -781,6 +783,7 @@ fn a_deep_undo_after_the_confirmations_does_not_stop_the_claim() {
     // was agreed, so the swap goes on even then.
     for elsewhere in [false, true] {
         let mut pair = Pair::new(TOKEN);
+        pair.world.borrow_mut().ombre.signers = Signers::Nobody;
         pair.run(0, 3 * HOUR, |age, pair| {
             let mut world = pair.world.borrow_mut();
             if age == 40 * MINUTE {
@@ -807,6 +810,207 @@ fn a_deep_undo_after_the_confirmations_does_not_stop_the_claim() {
             assert_eq!(pair.outcomes(), [Some(Outcome::Swapped); 2]);
         }
     }
+}
+
+#[test]
+fn an_omb_payment_waits_for_its_checkpoint() {
+    // The signers are away for some time, or the buyer cannot find out what they have decided. Whatever happens, the
+    // buyer confirms nothing that Ombre can still undo.
+    for (start, unsure) in (0..40).flat_map(|start| [(start, false), (start, true)]) {
+        let when = format!("after {start} minutes, unsure {unsure}");
+        let mut pair = Pair::new(TOKEN);
+        let mut waited = false;
+        pair.run(0, 6 * HOUR, |age, pair| {
+            let away = minutes(start, 200).contains(&age);
+            {
+                let ombre = &mut pair.world.borrow_mut().ombre;
+                if away && !unsure {
+                    ombre.signers = Signers::Away;
+                } else {
+                    ombre.signers = Signers::AtWork;
+                }
+                ombre.unsure = if away && unsure {
+                    ["buyer".into()].into()
+                } else {
+                    Default::default()
+                };
+            }
+            if pair.escrow_state() == EscrowState::Ready {
+                let block = pair.payment().unwrap().block.unwrap();
+                assert!(block.height <= pair.world.borrow().ombre.fixed, "{when}");
+            }
+            let waits =
+                |program: &Program| matches!(program.last[..], [(_, Step::Waiting(Waiting::Checkpoint))]);
+            waited |= waits(&pair.buyer);
+            // As soon as they are back, they decide with the next block, and the buyer looks after it.
+            if waits(&pair.buyer) && age > 201 * MINUTE {
+                panic!("{when}: the buyer still waits after {age} seconds");
+            }
+            [true, true]
+        });
+        // Without any news of the signers from the beginning on, the buyer does not open the escrow.
+        let expected = if start < 2 && unsure {
+            ([Some(Outcome::NothingPaid); 2], NOTHING)
+        } else {
+            ([Some(Outcome::Swapped); 2], SWAPPED)
+        };
+        assert_eq!((pair.outcomes(), pair.changes()), expected, "{when}");
+        // The payment is final after 26 minutes, and has its confirmations after 38.
+        assert_eq!(waited, start < if unsure { 38 } else { 26 }, "{when}");
+    }
+}
+
+#[test]
+fn nobody_asks_for_a_checkpoint_that_does_not_matter() {
+    // Otherwise the user could read about problems that are none.
+    let mut pair = Pair::new(TOKEN);
+    let mut asked = [None; 2];
+    pair.run(0, 40 * HOUR, |_, pair| {
+        let confirmed = !matches!(pair.escrow_state(), EscrowState::None | EscrowState::Open);
+        let paid = pair.payment().is_some();
+        for (side, (wallet, over)) in [("buyer", confirmed), ("seller", paid)].into_iter().enumerate() {
+            let now = pair.world.borrow().ombre.asked[wallet];
+            assert_eq!(asked[side].unwrap_or(now), now, "{wallet}");
+            asked[side] = over.then_some(now);
+        }
+        [true, true]
+    });
+    assert_eq!(pair.outcomes(), [Some(Outcome::Swapped); 2]);
+    assert!(asked.iter().all(Option::is_some));
+}
+
+#[test]
+fn without_checkpoints_the_buyer_takes_the_payment_back_in_time() {
+    let mut pair = Pair::new(ETH);
+    pair.run(0, 12 * HOUR, |age, pair| {
+        if age == 17 * MINUTE {
+            pair.world.borrow_mut().ombre.signers = Signers::Away;
+        }
+        match pair.escrow_state() {
+            EscrowState::Open => assert!(age <= 4 * HOUR + MINUTE),
+            EscrowState::Refunded => assert!(age >= 4 * HOUR),
+            state => assert!(age < MINUTE, "{state:?}"),
+        }
+        if (HOUR..4 * HOUR).contains(&age) {
+            let payment = pair.payment().unwrap().block.unwrap();
+            assert!(payment.blocks_after > 20 && pair.buyer.waits_for() == Waiting::Checkpoint);
+        }
+        [true, true]
+    });
+    assert_eq!(pair.outcomes(), [Some(Outcome::Returned); 2]);
+    assert_eq!(pair.changes(), NOTHING);
+}
+
+#[test]
+fn nobody_pays_while_the_signers_are_away() {
+    // They have gone right after the talk, and are back an hour later or never. The buyer pays nothing.
+    for back in [HOUR, 100 * HOUR] {
+        let mut pair = Pair::new(TOKEN);
+        pair.run(0, 3 * HOUR, |age, pair| {
+            {
+                let ombre = &mut pair.world.borrow_mut().ombre;
+                if age == 0 {
+                    ombre.signers = Signers::Away;
+                    ombre.fixed = ombre.height - 40;
+                }
+                if age == back {
+                    ombre.signers = Signers::AtWork;
+                }
+            }
+            if minutes(1, 25).contains(&age) {
+                assert_eq!(pair.buyer.waits_for(), Waiting::Checkpoint);
+            }
+            [true, true]
+        });
+        assert_eq!(pair.outcomes(), [Some(Outcome::NothingPaid); 2]);
+        assert_eq!(pair.changes(), NOTHING);
+        assert!(pair.world.borrow().evm.txs.is_empty());
+    }
+    // They have gone after the opening. The seller waits as long as there is enough time.
+    for (back, outcomes) in [
+        (80, [Some(Outcome::Swapped); 2]),
+        (100, [Some(Outcome::Returned), Some(Outcome::NothingPaid)]),
+    ] {
+        let mut pair = Pair::new(TOKEN);
+        pair.run(0, 6 * HOUR, |age, pair| {
+            {
+                let ombre = &mut pair.world.borrow_mut().ombre;
+                if age == 2 * MINUTE {
+                    ombre.signers = Signers::Away;
+                    ombre.fixed = ombre.height - 40;
+                }
+                if age == back * MINUTE {
+                    ombre.signers = Signers::AtWork;
+                }
+            }
+            if minutes(20, 80).contains(&age) {
+                assert_eq!(pair.seller.waits_for(), Waiting::Checkpoint);
+                assert!(pair.world.borrow().ombre.txs.is_empty());
+            }
+            [true, true]
+        });
+        assert_eq!(pair.outcomes(), outcomes);
+        pair.assert_fair("the signers were away");
+    }
+}
+
+#[test]
+fn somebody_rewrites_everything_that_is_not_final() {
+    // The seller has most of the computers that mine Ombre. At some moment, all blocks that are not final are gone, and
+    // the payment with them. The buyer has confirmed it only if it stays.
+    let mut ends = [0; 2];
+    for (away, rewritten) in (0..60).flat_map(|n| [5, 15, 30, 100].map(|away| (away, 6 + 2 * n))) {
+        let mut duel = Duel::new(Role::Seller, TOKEN);
+        duel.run(0, 40 * HOUR, |age, world, seller| {
+            if age == 5 * MINUTE {
+                world.ombre.pay_now("seller", &seller.address, OMB);
+            }
+            if age == away * MINUTE {
+                world.ombre.signers = Signers::Away;
+            }
+            if age == rewritten * MINUTE {
+                world.ombre.rewrite("seller");
+            }
+            if seller.state(world) == EscrowState::Ready {
+                seller.call(world, Call::Claim);
+            }
+            seller.steal(world);
+            true
+        });
+        let when = format!("away after {away} minutes, rewritten after {rewritten}");
+        match duel.outcome() {
+            Some(Outcome::Swapped) => assert_eq!(duel.change(), SWAPPED[0], "{when}"),
+            Some(Outcome::Returned) => assert_eq!(duel.change(), (0, 0), "{when}"),
+            other => panic!("{other:?} {when}"),
+        }
+        ends[usize::from(duel.outcome() == Some(Outcome::Returned))] += 1;
+    }
+    assert!(ends.iter().all(|count| *count > 50), "{ends:?}");
+}
+
+#[test]
+fn ombre_changes_over_while_the_buyer_looks() {
+    // The signers have decided on another branch without the payment. The node changes over to it between its answer
+    // about the last final block and the one about the payment. So the two answers belong to different chains.
+    let mut duel = Duel::new(Role::Seller, ETH);
+    duel.run(0, 3 * HOUR, |age, world, seller| {
+        let ombre = &mut world.ombre;
+        if age == 5 * MINUTE {
+            ombre.signers = Signers::Away;
+            ombre.pay_now("seller", &seller.address, OMB);
+        }
+        if age == HOUR {
+            ombre.in_between = Some(|ombre| {
+                ombre.rewrite("seller");
+                ombre.signers = Signers::AtWork;
+                (0..100).for_each(|_| ombre.mine());
+            });
+        }
+        assert_ne!(seller.state(world), EscrowState::Ready);
+        true
+    });
+    assert_eq!(duel.outcome(), Some(Outcome::Returned));
+    assert_eq!(duel.change(), (0, 0));
 }
 
 #[test]
@@ -844,6 +1048,17 @@ fn a_silent_ombre_node_does_not_stop_the_claim() {
     });
     assert_eq!(pair.outcomes(), [Some(Outcome::Swapped); 2]);
     assert_eq!(pair.changes(), SWAPPED);
+    // After the payment, the checkpoints do not matter to the seller at all.
+    let mut pair = Pair::new(TOKEN);
+    pair.run(0, 40 * HOUR, |age, pair| {
+        if age == 25 * MINUTE {
+            assert!(pair.payment().is_some());
+            pair.world.borrow_mut().ombre.unsure.insert("seller".into());
+        }
+        // The buyer goes away before the payment is confirmed, so the claim must wait until T1.
+        [age < 30 * MINUTE, true]
+    });
+    assert_eq!(pair.outcomes()[1], Some(Outcome::Swapped));
 }
 
 #[test]

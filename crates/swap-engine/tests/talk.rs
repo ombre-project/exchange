@@ -3,6 +3,7 @@
 
 mod sim;
 use sim::evm::TOKEN;
+use sim::ombre::Signers;
 use sim::*;
 use swap_engine::message::*;
 use swap_engine::*;
@@ -635,6 +636,22 @@ fn a_swap_needs_working_nodes_and_enough_money() {
     ));
     let silent = |world: &mut World| world.ombre.silent = ["buyer".into()].into();
     assert_eq!(missing(Role::Buyer, ETH, silent, 0), waits(Waiting::OmbreNode));
+
+    // The signers of the checkpoints: the last final block can have 30 more on top. Nobody can swap without them,
+    // unless this Ombre has none at all.
+    let old = |world: &mut World| world.ombre.fixed = world.ombre.height - 31;
+    let too_old = |world: &mut World| world.ombre.fixed = world.ombre.height - 32;
+    let without = |world: &mut World| {
+        world.ombre.fixed = 0;
+        world.ombre.signers = Signers::Nobody;
+    };
+    let unsure = |world: &mut World| world.ombre.unsure = ["buyer".into(), "seller".into()].into();
+    for role in [Role::Buyer, Role::Seller] {
+        assert_eq!(missing(role, ETH, old, 0), Ok(()));
+        assert_eq!(missing(role, ETH, too_old, 0), waits(Waiting::Checkpoint));
+        assert_eq!(missing(role, ETH, unsure, 0), waits(Waiting::Checkpoint));
+        assert_eq!(missing(role, ETH, without, 0), Ok(()));
+    }
 }
 
 #[test]
@@ -712,6 +729,9 @@ fn a_wrong_ombre_node_is_not_trusted() {
                 _ => node.synchronized = false,
             }
             Ok(node)
+        }
+        fn fixed(&mut self) -> Result<Option<u64>, NoAnswer> {
+            self.0.fixed()
         }
         fn new_address(&mut self) -> Result<String, NoAnswer> {
             self.0.new_address()
